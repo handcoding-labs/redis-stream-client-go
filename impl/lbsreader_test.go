@@ -14,6 +14,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/handcoding-labs/redis-stream-client-go/configs"
+	"github.com/handcoding-labs/redis-stream-client-go/notifs"
+	"github.com/handcoding-labs/redis-stream-client-go/types/errs"
 )
 
 // replyError is a reply from the server, as go-redis reports one.
@@ -157,5 +159,139 @@ func TestWithRetryConfigFailoverTimeout(t *testing.T) {
 		if r.failoverTimeout != tt.want {
 			t.Errorf("FailoverTimeout %v: client uses %v, want %v", tt.in, r.failoverTimeout, tt.want)
 		}
+	}
+}
+
+// unreachableClient returns a client for an address nothing listens on, so every command fails with
+// a connection error and no Redis server is needed.
+func unreachableClient(t *testing.T, opts ...RecoverableRedisOption) *RecoverableRedisStreamClient {
+	t.Helper()
+	t.Setenv(configs.PodName, "unreachable")
+
+	rc := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 200 * time.Millisecond, MaxRetries: -1})
+	t.Cleanup(func() { _ = rc.Close() })
+
+	opts = append(opts, WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	c, err := NewRedisStreamClient(rc, "unreachable", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := c.(*RecoverableRedisStreamClient)
+	if !ok {
+		t.Fatalf("NewRedisStreamClient returned %T", c)
+	}
+	t.Cleanup(r.notificationBroker.Close)
+	return r
+}
+
+// A connection error during the Init check must not be reported as CLIENT UNBLOCK being denied:
+// the caller would then go and change ACLs for an outage.
+func TestCheckClientUnblockReportsConnectionErrorsAsRedisErrors(t *testing.T) {
+	r := unreachableClient(t)
+
+	err := r.checkClientUnblock(context.Background())
+	if errors.Is(err, errs.ErrClientUnblockNotPermitted) {
+		t.Fatalf("connection error reported as ErrClientUnblockNotPermitted: %v", err)
+	}
+	var redisErr *errs.RedisErr
+	if !errors.As(err, &redisErr) || redisErr.Op != errs.OpCheckClientUnblock {
+		t.Fatalf("checkClientUnblock error = %v, want a RedisErr for %q", err, errs.OpCheckClientUnblock)
+	}
+}
+
+func TestLBSNodeClientReturnsClusterErrors(t *testing.T) {
+	t.Setenv(configs.PodName, "cluster-unreachable")
+	cc := redis.NewClusterClient(&redis.ClusterOptions{
+		Addrs: []string{"127.0.0.1:1"}, DialTimeout: 200 * time.Millisecond, MaxRetries: -1,
+	})
+	defer func() { _ = cc.Close() }()
+
+	c, err := NewRedisStreamClient(cc, "cluster-unreachable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := c.(*RecoverableRedisStreamClient)
+	if !ok {
+		t.Fatalf("NewRedisStreamClient returned %T", c)
+	}
+	defer r.notificationBroker.Close()
+
+	node, err := r.lbsNodeClient(context.Background())
+	if err == nil {
+		t.Fatalf("lbsNodeClient returned %v with no error for an unreachable cluster", node)
+	}
+}
+
+// The reader's whole error path: the connection cannot be opened, the error is retried as a
+// failover for FailoverTimeout, then handed to the processor, and the reads channel is closed.
+func TestReadLBSHandsErrorToProcessorAfterFailoverTimeout(t *testing.T) {
+	const failoverTimeout = 300 * time.Millisecond
+	r := unreachableClient(t, WithRetryConfig(RetryConfig{
+		MaxRetries: 1, InitialRetryDelay: 10 * time.Millisecond, MaxRetryDelay: 50 * time.Millisecond,
+		FailoverTimeout: failoverTimeout,
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := make(chan lbsRead)
+	start := time.Now()
+	go r.readLBS(ctx, reads, make(chan struct{}))
+
+	select {
+	case read := <-reads:
+		if read.err == nil || !isFailoverError(read.err) {
+			t.Fatalf("reader handed %+v, want its connection error", read)
+		}
+		if elapsed := time.Since(start); elapsed < failoverTimeout {
+			t.Fatalf("reader gave up after %v, before the failover timeout of %v", elapsed, failoverTimeout)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("reader did not give up")
+	}
+
+	select {
+	case _, ok := <-reads:
+		if ok {
+			t.Fatal("reader sent another result after giving up")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not close reads after giving up")
+	}
+}
+
+func TestProcessLBSStreamTerminatesOnReaderExit(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		send     func(chan<- lbsRead)
+		wantInfo string
+	}{
+		{"reader gave up", func(reads chan<- lbsRead) { reads <- lbsRead{err: errors.New("boom")} }, "boom"},
+		{"reader exited", func(reads chan<- lbsRead) { close(reads) }, "context done"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unreachableClient(t)
+			reads := make(chan lbsRead)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				r.processLBSStream(context.Background(), reads, make(chan struct{}, 1))
+			}()
+
+			tt.send(reads)
+
+			select {
+			case n := <-r.notificationBroker.Output():
+				if n.Type != notifs.StreamTerminated || n.AdditionalInfo["info"] != tt.wantInfo {
+					t.Fatalf("notification = %+v, want StreamTerminated with info %q", n, tt.wantInfo)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no StreamTerminated notification")
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("processor did not exit")
+			}
+		})
 	}
 }
