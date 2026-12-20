@@ -58,6 +58,7 @@ client, err := rsc.NewRedisStreamClient(
         MaxRetries:        -1,                   // Default: 5
         InitialRetryDelay: 100*time.Millisecond, // Default: 100 * time.Millisecond
         MaxRetryDelay:     30*time.Second,       // Default: 30 * time.Second
+        FailoverTimeout:   60*time.Second,       // Default: 60s (0 => default, <0 => off)
     }),
     rsc.WithLogger(slog.New(customHandler)),    // Optional: custom logger
 )
@@ -67,7 +68,7 @@ client, err := rsc.NewRedisStreamClient(
 |--------|-------------|---------|
 | `WithClusterMode(m)` | `ClusterModeSingleShard` or `ClusterModeOSS` (Redis Cluster) | SingleShard |
 | `WithRecoveryConfig(c)` | Tunes the periodic reconciliation scan (interval, min idle, batch, retries, DLQ) | 60s / 30s / 50 / 3 / "" |
-| `WithRetryConfig(config)` | Configure LBS-read retry behavior (see below) | 5 retries, 100ms-30s backoff |
+| `WithRetryConfig(config)` | Configure LBS-read retry behavior (see below) | 5 retries, 100ms-30s backoff, 60s failover timeout |
 | `WithLogger(logger)` | Custom slog.Logger implementation | slog.Default() |
 | `WithMetricsRecorder(recorder)` | Provide your own `metrics.Recorder` implementation for instrumentation | &metrics.NoopRecorder{} |
 
@@ -80,6 +81,14 @@ client, err := rsc.NewRedisStreamClient(
     - `MaxRetries = -1` => unlimited retries (recommended for production)  
              `= 0` => fail immediately (not recommended)  
              `> 0` = specific number of retry attempts
+- Errors that mean the Redis node serving the LBS stream is unreachable or changing role (connection
+  refused, reset, EOF, timeouts, and the `CLUSTERDOWN`, `TRYAGAIN`, `MOVED`, `ASK`, `LOADING`,
+  `READONLY` and `MASTERDOWN` replies) do **not** count against `MaxRetries`. The reader retries them,
+  at least once a second, until they have lasted `FailoverTimeout`, then terminates the stream. This
+  lets a consumer ride out a failover after a master dies, which takes about `cluster-node-timeout`
+  plus an election on a Redis Cluster (Sentinel: `down-after-milliseconds` plus the failover).
+  Set `FailoverTimeout` above that time for your deployment; a negative value counts these errors
+  against `MaxRetries` like any other, as before.
 - Logger defaults to `slog.Default()` which writes to `stderr`. Use `WithLogger()` to provide custom logging handler (e.g., for Cloud Logging, JSON formatting, etc.)
 - **Metrics:** to collect operational metrics, pass a recorder via `WithMetricsRecorder`.  A Prometheus implementation is included under
   `examples/prometheus`; see [docs/METRICS.md](METRICS.md) for full details.

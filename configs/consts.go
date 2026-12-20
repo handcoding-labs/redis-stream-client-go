@@ -30,6 +30,10 @@ const (
 	DefaultMaxRetries               = 5
 	DefaultInitialRetryDelay        = 100 * time.Millisecond
 	DefaultMaxRetryDelay            = 30 * time.Second
+	// DefaultFailoverTimeout is how long the LBS reader keeps retrying while it cannot reach the node
+	// serving the LBS stream. It covers a cluster failover with the default cluster-node-timeout of
+	// 15s, and a Sentinel failover with the default down-after-milliseconds of 30s, with margin.
+	DefaultFailoverTimeout = 60 * time.Second
 )
 
 // Reconciliation / recovery stream field names and DLQ markers (cluster support).

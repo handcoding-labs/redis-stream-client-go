@@ -72,6 +72,9 @@ type RecoverableRedisStreamClient struct {
 	initialRetryDelay time.Duration
 	// maxRetryDelay is the maximum delay between retries
 	maxRetryDelay time.Duration
+	// failoverTimeout is how long connection and failover errors on the LBS read are retried;
+	// negative means they count against maxRetries instead
+	failoverTimeout time.Duration
 	// metricsRecorder is used to record metrics related to Redis mutex operations and stream processing
 	metricsRecorder metrics.Recorder
 	// clusterMode selects the keyspace-notification and recovery strategy
@@ -127,6 +130,7 @@ func NewRedisStreamClient(redisClient redis.UniversalClient, serviceName string,
 		maxRetries:        configs.DefaultMaxRetries,
 		initialRetryDelay: configs.DefaultInitialRetryDelay,
 		maxRetryDelay:     configs.DefaultMaxRetryDelay,
+		failoverTimeout:   configs.DefaultFailoverTimeout,
 		metricsRecorder:   &metrics.NoopRecorder{},
 		clusterMode:       ClusterModeSingleShard,
 		recoveryConfig:    DefaultRecoveryConfig(),

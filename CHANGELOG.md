@@ -7,11 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- The consumer no longer stops receiving work when the master serving the LBS stream dies. With the default `RetryConfig` the LBS reader gave up after about 3s of connection errors and sent `StreamTerminated`, before the cluster had promoted the replica (`cluster-node-timeout` plus an election; 15s+ with the Redis default). Connection errors and failover replies (`CLUSTERDOWN`, `TRYAGAIN`, `MOVED`, `ASK`, `LOADING`, `READONLY`, `MASTERDOWN`) on the LBS read no longer count against `MaxRetries`: they are retried at least once a second until they have lasted the new `RetryConfig.FailoverTimeout` (default 60s; negative restores the old behaviour). This applies to every client type, so a Sentinel failover or a standalone restart is ridden out too. Other errors still count against `MaxRetries`.
+- The LBS reader's error count was only reset by a read that returned messages, so on an idle stream errors from separate incidents added up towards `MaxRetries`. An empty read (block timeout) now resets it too.
 - `Done` interrupts the consumer's blocking LBS read with `CLIENT UNBLOCK` instead of waiting for it, so it returns within milliseconds and leaves no read parked on the server. The read runs on a dedicated connection in its own goroutine, separate from the goroutine that takes locks and sends notifications. Each read blocks for at most the heartbeat interval.
 - Shutdown could panic with "send on closed channel": `Done` closed the notification broker before cancelling the goroutines that send to it, and the broker closed its multi-sender input channel. `Done` now cancels and waits for every sender before closing the output channel, and the broker no longer closes its input channel.
 - `Done` no longer hangs while the LBS stream is idle. The LBS read used `Block: 0`, which go-redis does not interrupt on context cancellation.
 
 ### Added
+- `RetryConfig.FailoverTimeout` (default 60s, `configs.DefaultFailoverTimeout`): how long the LBS reader keeps retrying while the node serving the LBS stream is unreachable or failing over.
 - **Redis Cluster (OSS) support** ([#60](https://github.com/handcoding-labs/redis-stream-client-go/issues/60)).
   - `impl.WithClusterMode(impl.ClusterModeSingleShard | impl.ClusterModeOSS)`. In `ClusterModeOSS`
     the client enables keyspace notifications and subscribes on every master node

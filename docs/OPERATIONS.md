@@ -310,7 +310,10 @@ case notifs.StreamTerminated:
 
 Common causes:
 - Context cancellation
-- Redis connection error
+- Redis connection error: the node serving the LBS stream stayed unreachable for longer than
+  `RetryConfig.FailoverTimeout` (default 60s), or another read error repeated more than
+  `RetryConfig.MaxRetries` times. If this happens during failovers, raise `FailoverTimeout` above the
+  time your cluster takes to promote a replica (about `cluster-node-timeout` plus a few seconds).
 - Explicit `Done()` call
 
 ## Memory Management Best Practices

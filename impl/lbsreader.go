@@ -27,7 +27,8 @@ import (
 // lbsRead is one result handed from the reader to the processor.
 type lbsRead struct {
 	streams []redis.XStream
-	// err is set when the reader has given up after maxRetries consecutive errors.
+	// err is set when the reader has given up: after maxRetries consecutive errors, or after
+	// failoverTimeout of connection and failover errors.
 	err error
 }
 
@@ -148,12 +149,10 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 
 		res, err := r.readLBSOnce(ctx, &conn)
 
-		// redis.Nil means the block timed out or was interrupted by CLIENT UNBLOCK: re-check ctx.
-		if errors.Is(err, redis.Nil) {
-			continue
-		}
+		// redis.Nil means the block timed out or was interrupted by CLIENT UNBLOCK.
+		idle := errors.Is(err, redis.Nil)
 
-		if err != nil {
+		if err != nil && !idle {
 			if r.isContextDone(ctx) {
 				return
 			}
@@ -169,11 +168,17 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 			return
 		}
 
-		// successful read - reset error tracking
-		if backoff.errors > 0 {
+		// successful read, possibly an empty one - reset error tracking, so that a later error starts
+		// a new run even when the stream has been idle since the recovery
+		if backoff.attempts > 0 {
 			r.logger.Info("LBS stream read recovered after errors",
-				"consecutive_errors", backoff.errors)
+				"consecutive_errors", backoff.attempts,
+				"erroring_for", time.Since(backoff.since).Round(time.Millisecond))
 			backoff = lbsBackoff{delay: r.initialRetryDelay}
+		}
+
+		if idle {
+			continue
 		}
 
 		// If the client stops here, the messages just read stay in this consumer's pending list and
@@ -210,14 +215,57 @@ func (r *RecoverableRedisStreamClient) readLBSOnce(ctx context.Context, conn **l
 	}).Result()
 }
 
-// lbsBackoff tracks consecutive LBS read errors and the delay before the next attempt.
+// maxFailoverRetryDelay caps the delay between attempts while the LBS node is unreachable or
+// changing role, so that the reader finds the promoted replica soon after a failover completes
+// instead of sleeping through it on a long exponential backoff. An attempt against a dead node
+// fails fast (connection refused), so polling at this rate is cheap.
+const maxFailoverRetryDelay = time.Second
+
+// lbsBackoff tracks the current run of LBS read errors and the delay before the next attempt.
 type lbsBackoff struct {
+	// errors counts the errors in the run that are charged against maxRetries.
 	errors int
-	delay  time.Duration
+	// attempts counts every error in the run, for logging.
+	attempts int
+	// since is when the run started; zero while there is none.
+	since time.Time
+	delay time.Duration
+}
+
+// failoverErrorPrefixes are the server replies that mean the LBS node is changing role or the cluster
+// is reconfiguring, so the read should succeed once a master serves the slot again.
+var failoverErrorPrefixes = []string{"CLUSTERDOWN", "TRYAGAIN", "MOVED", "ASK", "LOADING", "READONLY", "MASTERDOWN"}
+
+// isFailoverError reports whether err means the node serving the LBS stream cannot be reached or is
+// changing role, as during a failover, rather than that the read itself is wrong. Any error that is
+// not a reply from the server is a connection problem (refused, reset, EOF, timeout, no node for the
+// slot), except for the client having been closed.
+func isFailoverError(err error) bool {
+	if errors.Is(err, redis.ErrClosed) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	var redisErr redis.Error
+	if !errors.As(err, &redisErr) {
+		return true
+	}
+	for _, prefix := range failoverErrorPrefixes {
+		if redis.HasErrorPrefix(redisErr, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // retryLBSRead handles a failed LBS read. It reports whether the reader should try again; when it
 // returns false the reader exits, after handing the error to the processor if retries ran out.
+//
+// Errors from an unreachable node or a failover in progress (see isFailoverError) are retried until
+// they have lasted failoverTimeout, polling at least every maxFailoverRetryDelay. A hard-killed
+// master is only replaced once the cluster has noticed (cluster-node-timeout) and promoted a
+// replica, which takes far longer than a handful of quick retries. Other errors count against
+// maxRetries.
 func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err error, reads chan<- lbsRead,
 	backoff *lbsBackoff) bool {
 	// A dedicated connection bypasses the cluster client's own MOVED handling, so ask it to refresh
@@ -226,16 +274,45 @@ func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err err
 		cluster.ReloadState(ctx)
 	}
 
-	backoff.errors++
-	r.logger.Error("error while reading from LBS",
-		"error", err,
-		"consecutive_errors", backoff.errors,
-		"retry_delay", backoff.delay)
+	now := time.Now()
+	if backoff.since.IsZero() {
+		backoff.since = now
+	}
+	backoff.attempts++
+	outage := now.Sub(backoff.since)
 
-	if r.maxRetries >= 0 && backoff.errors > r.maxRetries {
+	failover := r.failoverTimeout >= 0 && isFailoverError(err)
+	delay := backoff.delay
+	if failover {
+		delay = min(delay, maxFailoverRetryDelay)
+	} else {
+		backoff.errors++
+	}
+
+	logArgs := []any{
+		"error", err,
+		"consecutive_errors", backoff.attempts,
+		"erroring_for", outage.Round(time.Millisecond),
+		"retry_delay", delay,
+	}
+
+	giveUp := false
+	switch {
+	case failover && outage >= r.failoverTimeout:
+		r.logger.Error("LBS node unreachable for longer than the failover timeout, terminating stream",
+			append(logArgs, "failover_timeout", r.failoverTimeout)...)
+		giveUp = true
+	case failover:
+		r.logger.Warn("LBS node unreachable or failing over, retrying", logArgs...)
+	case r.maxRetries >= 0 && backoff.errors > r.maxRetries:
 		r.logger.Error("max retries exceeded, terminating stream",
-			"max_retries", r.maxRetries,
-			"consecutive_errors", backoff.errors)
+			append(logArgs, "max_retries", r.maxRetries)...)
+		giveUp = true
+	default:
+		r.logger.Error("error while reading from LBS", logArgs...)
+	}
+
+	if giveUp {
 		select {
 		case reads <- lbsRead{err: err}:
 		case <-ctx.Done():
@@ -243,15 +320,12 @@ func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err err
 		return false
 	}
 
-	// sleep with exponential backoff before retrying
+	// sleep before retrying, with exponential backoff
 	select {
 	case <-ctx.Done():
 		return false
-	case <-time.After(backoff.delay):
-		backoff.delay *= 2
-		if backoff.delay > r.maxRetryDelay {
-			backoff.delay = r.maxRetryDelay
-		}
+	case <-time.After(delay):
+		backoff.delay = min(backoff.delay*2, r.maxRetryDelay)
 		return true
 	}
 }

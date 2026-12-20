@@ -327,7 +327,7 @@ client, err := impl.NewRedisStreamClient(
 
 - **`WithClusterMode(mode)`**: Selects the recovery/keyspace strategy — `ClusterModeSingleShard` (default) or `ClusterModeOSS` (requires a `*redis.ClusterClient`). See [Cluster support](#cluster-support).
 - **`WithRecoveryConfig(config)`**: Tunes the periodic reconciliation scan (`ReconciliationInterval`, `MinIdleTime`, `BatchSize`, `MaxRetries`, `DLQStream`, `DLQMaxLen`). Defaults: 60s / 30s / 50 / 3 / `"<service>-input-dlq"` / 10000. A `RecoveryConfigBuilder` (`NewRecoveryConfigBuilder().…Build()`) is also available and validates on `Build()`.
-- **`WithRetryConfig(config)`**: Configures retry/backoff for transient LBS read errors.
+- **`WithRetryConfig(config)`**: Configures retry/backoff for transient LBS read errors. Connection and failover errors on the LBS read are retried for `FailoverTimeout` (default 60s) instead of counting against `MaxRetries`, so a consumer survives a master being killed and its replica promoted; set it above your deployment's failover time (see [docs/USAGE.md](docs/USAGE.md)).
 - **`WithLogger(logger)`**: Provide a custom `*slog.Logger`.
 - **`WithMetricsRecorder(recorder)`**: Provide a `metrics.Recorder` for instrumentation (see [docs/METRICS.md](docs/METRICS.md)).
 
