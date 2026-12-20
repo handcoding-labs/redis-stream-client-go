@@ -41,7 +41,7 @@ func (r *RecoverableRedisStreamClient) cleanup() error {
 	r.lbsCtxCancelFunc()
 
 	// wait for all routines to exit; the reader's blocking read is interrupted with CLIENT UNBLOCK
-	// (or, where that is not permitted, ends within configs.DefaultLBSReadBlock)
+	// (or, if that misses, ends within hbInterval)
 	r.reader.Wait()
 	r.senders.Wait()
 

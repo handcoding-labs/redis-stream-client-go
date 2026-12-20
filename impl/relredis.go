@@ -174,6 +174,12 @@ func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.
 		}
 	}
 
+	// check before changing any server config: shutdown needs CLIENT UNBLOCK on a connection pinned
+	// to the node that serves the LBS stream
+	if err := r.checkClientUnblock(ctx); err != nil {
+		return nil, err
+	}
+
 	keyspaceErr := r.enableKeyspaceNotifsForExpiredEvents(ctx, false)
 	if keyspaceErr != nil {
 		return nil, keyspaceErr

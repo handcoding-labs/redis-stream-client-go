@@ -330,22 +330,16 @@ client.Done(ctx)
 ### Shutdown and the Redis connection
 
 `Done()` stops the client and waits for its goroutines to exit, but does **not** close the Redis
-client you passed in; you own it.
+client that was passed in. The client is owned by the consumer of the library.
 
 The consumer reads the LBS stream with a blocking `XREADGROUP` on a dedicated connection. Canceling a
-context does not interrupt a blocking read in go-redis, so on shutdown the client sends
+context does not interrupt a blocking read in go-redis, so on shutdown the library sends
 `CLIENT UNBLOCK` for that connection, and the read returns at once. `Done()` returns within
 milliseconds, and once it returns no read of the stopped consumer is left parked on the server, so a
-new LBS message goes to a live consumer.
+new LBS message goes to a live consumer. Each read blocks for at most the heartbeat interval, which
+bounds `Done()` in the rare case where the unblock arrives just before the read reaches the server.
 
-`CLIENT UNBLOCK` is in the `@admin` ACL category. If your Redis user may not run it (some managed
-services deny it), the client logs a warning and reads with a bounded block of
-`configs.DefaultLBSReadBlock` (2s) instead. `Done()` then takes up to that long, and in that window a
-new LBS message can still be handed to the stopping consumer. Nothing processes it there; the
-reconciliation scan recovers it after `RecoveryConfig.MinIdleTime` (it uses up one of the message's
-`RecoveryConfig.MaxRetries` and is never processed twice). Allowing the user `client|unblock`, for
-example with `ACL SETUSER <user> +client|unblock`, avoids both. The same bounded reads are used with
-client types that cannot pin a connection to one node, such as `*redis.Ring`.
+`CLIENT UNBLOCK` is a prerequisite; see [Redis Prerequisites](#redis-prerequisites).
 
 ## Client ID
 
@@ -367,6 +361,16 @@ Or in `redis.conf`:
 ```
 notify-keyspace-events KEx
 ```
+
+The Redis user needs `CONFIG GET` and `CONFIG SET` (to apply the keyspace config) and `CLIENT UNBLOCK`
+(to interrupt the blocking LBS read on shutdown). All three are in the `@admin` ACL category. If the
+user's ACL grants commands one by one, allow `client|unblock` as well, for example with
+`ACL SETUSER <user> +client|unblock`. `Init` checks this before changing any server config and returns
+`errs.ErrClientUnblockNotPermitted` if it is denied.
+
+The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`, because the LBS read runs on a
+connection pinned to the node that serves the LBS stream. `Init` returns
+`errs.ErrUnsupportedClientType` for other types, such as `*redis.Ring`.
 
 ## Error Handling
 

@@ -19,6 +19,7 @@ const (
 	OpReQueue                    RedisOp = "re-queuing LBS message"
 	OpRouteDLQ                   RedisOp = "routing message to DLQ"
 	OpReinitTopology             RedisOp = "reinitializing for cluster topology"
+	OpCheckClientUnblock         RedisOp = "checking that CLIENT UNBLOCK is permitted"
 )
 
 func (op RedisOp) String() string {

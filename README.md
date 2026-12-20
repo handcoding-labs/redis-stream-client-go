@@ -448,7 +448,7 @@ err := client.Done(ctx)
 
 This method calls `DoneStream` for all active streams and then performs additional cleanup like closing channels and canceling contexts. The internal `NotificationBroker` ensures all pending notifications are drained before the output channel is closed.
 
-`Done` does not close the Redis client you passed in; you own it. On shutdown the client interrupts its blocking read on the LBS stream with `CLIENT UNBLOCK`, so `Done` returns within milliseconds and leaves no read parked on the server. If your Redis user may not run `CLIENT UNBLOCK`, `Done` can take up to 2s; see [Shutdown and the Redis connection](docs/USAGE.md#shutdown-and-the-redis-connection).
+`Done` does not close the Redis client that was passed in; it is owned by the consumer of the library. On shutdown the client interrupts its blocking read on the LBS stream with `CLIENT UNBLOCK`, so `Done` returns within milliseconds and leaves no read parked on the server. See [Shutdown and the Redis connection](docs/USAGE.md#shutdown-and-the-redis-connection).
 
 Method `ID()` can be used to obtain client ID for logging purposes:
 
@@ -593,6 +593,8 @@ go get github.com/handcoding-labs/redis-stream-client-go
 
 - Go 1.25.8+
 - Redis 6.0+ with keyspace notifications enabled (`notify-keyspace-events KEx`)
+- A Redis user allowed to run `CONFIG GET`, `CONFIG SET` and `CLIENT UNBLOCK` (all `@admin`)
+- A `*redis.Client` or `*redis.ClusterClient` (`*redis.Ring` is not supported)
 - Environment variable: `POD_NAME` or `POD_IP`
 
 ## License

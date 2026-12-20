@@ -12,6 +12,14 @@ var (
 	ErrPodConfigMissing      = errors.New("pod name or pod IP is missing")
 	ErrInvalidRecoveryConfig = errors.New("invalid recovery config")
 	ErrClusterClientRequired = errors.New("ClusterModeOSS requires a *redis.ClusterClient")
+	// ErrUnsupportedClientType is returned by Init for a Redis client that is neither a *redis.Client
+	// nor a *redis.ClusterClient (for example *redis.Ring): the LBS read needs a connection pinned to
+	// the node that serves the LBS stream.
+	ErrUnsupportedClientType = errors.New("redis client must be a *redis.Client or a *redis.ClusterClient")
+	// ErrClientUnblockNotPermitted is returned by Init when the Redis user may not run CLIENT UNBLOCK,
+	// which the client needs to interrupt its blocking LBS read on shutdown. Like CONFIG SET, which
+	// the client already needs for keyspace notifications, it is in the @admin ACL category.
+	ErrClientUnblockNotPermitted = errors.New("redis user may not run CLIENT UNBLOCK")
 
 	ErrKeyspaceNotifsAllMastersFailed = errors.New("failed to enable keyspace notifications on every master")
 )

@@ -7,9 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
-- `Done` interrupts the consumer's blocking LBS read with `CLIENT UNBLOCK` instead of waiting for it, so it returns within milliseconds and leaves no read parked on the server. The read runs on a dedicated connection in its own goroutine, separate from the goroutine that takes locks and sends notifications. Where `CLIENT UNBLOCK` is not permitted, the client logs a warning and falls back to reads bounded by `configs.DefaultLBSReadBlock`.
+- `Done` interrupts the consumer's blocking LBS read with `CLIENT UNBLOCK` instead of waiting for it, so it returns within milliseconds and leaves no read parked on the server. The read runs on a dedicated connection in its own goroutine, separate from the goroutine that takes locks and sends notifications. Each read blocks for at most the heartbeat interval.
 - Shutdown could panic with "send on closed channel": `Done` closed the notification broker before cancelling the goroutines that send to it, and the broker closed its multi-sender input channel. `Done` now cancels and waits for every sender before closing the output channel, and the broker no longer closes its input channel.
-- `Done` no longer hangs while the LBS stream is idle. The LBS read used `Block: 0`, which go-redis does not interrupt on context cancellation; it now blocks for at most `configs.DefaultLBSReadBlock` (2s) per read, which also bounds shutdown latency.
+- `Done` no longer hangs while the LBS stream is idle. The LBS read used `Block: 0`, which go-redis does not interrupt on context cancellation.
 
 ### Added
 - **Redis Cluster (OSS) support** ([#60](https://github.com/handcoding-labs/redis-stream-client-go/issues/60)).
@@ -64,9 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/MIGRATION.md`.
 - `types.RedisStreamClient` gained `ReinitTopology(ctx) error`.
 - Recovery requires **Redis 6.2+** (the scan uses `XPENDING ... IDLE`).
+- `Init` requires the Redis user to be allowed `CLIENT UNBLOCK` (in `@admin`, like the `CONFIG SET` the client already needs) and returns the new sentinel `errs.ErrClientUnblockNotPermitted` otherwise. It also returns `errs.ErrUnsupportedClientType` for a Redis client other than `*redis.Client` or `*redis.ClusterClient`, such as `*redis.Ring`.
 - `NotificationBroker` moved from `notifs` to an internal package, so the broker that owns the output channel can no longer be created or closed outside the client ([#123](https://github.com/handcoding-labs/redis-stream-client-go/issues/123)). `notifs.NewNotificationBroker`, `notifs.ErrContextDone` and `notifs.ErrAlreadyClosed` are removed. The notification types (`RecoverableRedisNotification`, `LBSInfo`, `LBSInputMessage`) stay in `notifs`.
 
 See [`docs/MIGRATION.md`](docs/MIGRATION.md) for upgrade steps.
-
-### Known limitations
-- If the Redis user may not run `CLIENT UNBLOCK`, `Done()` can take up to `configs.DefaultLBSReadBlock` (2s), and a message added in that window can be handed to the stopping consumer. It is recovered by the reconciliation scan after `MinIdleTime` and uses one retry; it is never processed twice. See "Shutdown and the Redis connection" in `docs/USAGE.md`.

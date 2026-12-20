@@ -3,12 +3,14 @@ package impl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/handcoding-labs/redis-stream-client-go/configs"
 	"github.com/handcoding-labs/redis-stream-client-go/notifs"
+	"github.com/handcoding-labs/redis-stream-client-go/types/errs"
 )
 
 // The LBS stream is read by two goroutines. The reader only runs the blocking XREADGROUP and hands
@@ -29,34 +31,26 @@ type lbsRead struct {
 	err error
 }
 
-// xReadGrouper is the one command the reader needs, satisfied by both a dedicated *redis.Conn and
-// the shared client.
-type xReadGrouper interface {
-	XReadGroup(ctx context.Context, a *redis.XReadGroupArgs) *redis.XStreamSliceCmd
-}
-
-// lbsConn is what the reader issues XREADGROUP on.
+// lbsConn is the dedicated connection the reader issues XREADGROUP on.
 type lbsConn struct {
-	cmd xReadGrouper
-	// conn is the dedicated connection, nil when reading on the shared client.
 	conn *redis.Conn
-	// block is how long each XREADGROUP may block.
-	block time.Duration
-	// stop deregisters the CLIENT UNBLOCK hook, nil when there is none.
+	// stop deregisters the CLIENT UNBLOCK hook.
 	stop func() bool
+	// unblocked is closed when the CLIENT UNBLOCK hook has finished running.
+	unblocked chan struct{}
 }
 
+// close closes the connection. If the CLIENT UNBLOCK hook has already started, it first waits for
+// it, so that Done does not return while the hook is still using the caller's Redis client.
 func (c *lbsConn) close() {
-	if c.stop != nil {
-		c.stop()
+	if !c.stop() {
+		<-c.unblocked
 	}
-	if c.conn != nil {
-		_ = c.conn.Close()
-	}
+	_ = c.conn.Close()
 }
 
-// lbsNodeClient returns a client for the node that serves the LBS stream, or nil if the client
-// type has no way to pin one (for example *redis.Ring).
+// lbsNodeClient returns a client for the node that serves the LBS stream. Init rejects client
+// types that cannot pin one (for example *redis.Ring), so the default case is not reached there.
 func (r *RecoverableRedisStreamClient) lbsNodeClient(ctx context.Context) (*redis.Client, error) {
 	switch c := r.redisClient.(type) {
 	case *redis.Client:
@@ -64,60 +58,71 @@ func (r *RecoverableRedisStreamClient) lbsNodeClient(ctx context.Context) (*redi
 	case *redis.ClusterClient:
 		return c.MasterForKey(ctx, r.lbsName())
 	default:
-		return nil, nil
+		return nil, errs.ErrUnsupportedClientType
 	}
 }
 
-// openLBSConn returns an interruptible dedicated connection when the deployment allows it, and
-// otherwise the shared client with a short bounded block, so that a canceled reader still notices
-// within configs.DefaultLBSReadBlock.
-func (r *RecoverableRedisStreamClient) openLBSConn(ctx context.Context, readerDone <-chan struct{}) *lbsConn {
-	fallback := &lbsConn{cmd: r.redisClient, block: configs.DefaultLBSReadBlock}
-
+// checkClientUnblock verifies at Init that the Redis user may run CLIENT UNBLOCK, which shutdown
+// needs to interrupt the reader. CLIENT UNBLOCK on a connection that is not blocked returns 0.
+func (r *RecoverableRedisStreamClient) checkClientUnblock(ctx context.Context) error {
 	node, err := r.lbsNodeClient(ctx)
 	if err != nil {
-		r.logger.Warn("cannot pin a connection for the LBS read; using bounded reads", "error", err)
-		return fallback
-	}
-	if node == nil {
-		return fallback
+		return err
 	}
 
 	conn := node.Conn()
+	defer func() { _ = conn.Close() }()
+
 	id, err := conn.ClientID(ctx).Result()
 	if err != nil {
-		_ = conn.Close()
-		r.logger.Warn("cannot get the LBS connection's client id; using bounded reads", "error", err)
-		return fallback
+		return errs.NewRedisError(errs.OpCheckClientUnblock, err)
 	}
 
-	// CLIENT UNBLOCK for a client that is not blocked returns 0. It fails if the user may not run it
-	// (it is in the @admin ACL category, which some managed services deny).
-	if err := node.ClientUnblock(ctx, id).Err(); err != nil {
-		_ = conn.Close()
-		r.logger.Warn("CLIENT UNBLOCK is not permitted; using bounded reads, so Done can take up to "+
-			configs.DefaultLBSReadBlock.String(), "error", err)
-		return fallback
+	if err := conn.ClientUnblock(ctx, id).Err(); err != nil {
+		// a reply from the server (NOPERM, or an unknown command where it is renamed or disabled)
+		// means the command cannot be used; anything else is a connection problem
+		var redisErr redis.Error
+		if errors.As(err, &redisErr) {
+			return fmt.Errorf("%w: %w", errs.ErrClientUnblockNotPermitted, err)
+		}
+		return errs.NewRedisError(errs.OpCheckClientUnblock, err)
 	}
 
+	return nil
+}
+
+// openLBSConn opens a dedicated connection to the node serving the LBS stream and arranges for
+// CLIENT UNBLOCK to be sent for it when ctx is canceled.
+func (r *RecoverableRedisStreamClient) openLBSConn(ctx context.Context) (_ *lbsConn, err error) {
+	node, err := r.lbsNodeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	conn := node.Conn()
+	defer func() {
+		if err != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	id, err := conn.ClientID(ctx).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	// One attempt is enough. If it lands just before the reader's XREADGROUP reaches the server, it
+	// finds nothing to unblock, and the read then ends when its block (hbInterval) runs out.
+	unblocked := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		// Repeat until the reader has exited: an unblock that reaches the server just before the
-		// reader's XREADGROUP does finds nothing to unblock.
-		ticker := time.NewTicker(configs.LBSUnblockRetryInterval)
-		defer ticker.Stop()
-		for {
-			if err := node.ClientUnblock(context.Background(), id).Err(); err != nil {
-				r.logger.Debug("CLIENT UNBLOCK for the LBS reader failed; retrying until it exits", "error", err)
-			}
-			select {
-			case <-readerDone:
-				return
-			case <-ticker.C:
-			}
+		defer close(unblocked)
+		if err := node.ClientUnblock(context.Background(), id).Err(); err != nil {
+			r.logger.Warn("CLIENT UNBLOCK for the LBS reader failed; its read ends within the heartbeat interval",
+				"error", err)
 		}
 	})
 
-	return &lbsConn{cmd: conn, conn: conn, block: configs.DefaultLBSInterruptibleReadBlock, stop: stop}
+	return &lbsConn{conn: conn, stop: stop, unblocked: unblocked}, nil
 }
 
 // readLBS runs the blocking read on the LBS stream and hands every result to the processor,
@@ -125,8 +130,6 @@ func (r *RecoverableRedisStreamClient) openLBSConn(ctx context.Context, readerDo
 // work once it has taken the locks for the previous batch. It never sends notifications, and it
 // closes reads when it exits.
 func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<- lbsRead, processed <-chan struct{}) {
-	readerDone := make(chan struct{})
-	defer close(readerDone)
 	defer close(reads)
 
 	var conn *lbsConn
@@ -143,30 +146,23 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 			return
 		}
 
-		if conn == nil {
-			conn = r.openLBSConn(ctx, readerDone)
-		}
-
-		res := conn.cmd.XReadGroup(ctx, &redis.XReadGroupArgs{
-			Group:    r.lbsGroupName(),
-			Consumer: r.consumerID,
-			Streams:  []string{r.lbsName(), configs.PendingMsgID},
-			Block:    conn.block,
-		})
+		res, err := r.readLBSOnce(ctx, &conn)
 
 		// redis.Nil means the block timed out or was interrupted by CLIENT UNBLOCK: re-check ctx.
-		if errors.Is(res.Err(), redis.Nil) {
+		if errors.Is(err, redis.Nil) {
 			continue
 		}
 
-		if err := res.Err(); err != nil {
+		if err != nil {
 			if r.isContextDone(ctx) {
 				return
 			}
 			// Drop the connection: after a failover or a slot move the LBS stream may now live on
 			// another node, so the next attempt pins a fresh one.
-			conn.close()
-			conn = nil
+			if conn != nil {
+				conn.close()
+				conn = nil
+			}
 			if r.retryLBSRead(ctx, err, reads, &backoff) {
 				continue
 			}
@@ -183,7 +179,7 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 		// If the client stops here, the messages just read stay in this consumer's pending list and
 		// the reconciliation scan recovers them, as for a consumer that died.
 		select {
-		case reads <- lbsRead{streams: res.Val()}:
+		case reads <- lbsRead{streams: res}:
 		case <-ctx.Done():
 			return
 		}
@@ -193,6 +189,25 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 			return
 		}
 	}
+}
+
+// readLBSOnce opens the dedicated connection if there is none, then runs one blocking XREADGROUP
+// on it, blocking for at most hbInterval.
+func (r *RecoverableRedisStreamClient) readLBSOnce(ctx context.Context, conn **lbsConn) ([]redis.XStream, error) {
+	if *conn == nil {
+		c, err := r.openLBSConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		*conn = c
+	}
+
+	return (*conn).conn.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group:    r.lbsGroupName(),
+		Consumer: r.consumerID,
+		Streams:  []string{r.lbsName(), configs.PendingMsgID},
+		Block:    r.hbInterval,
+	}).Result()
 }
 
 // lbsBackoff tracks consecutive LBS read errors and the delay before the next attempt.

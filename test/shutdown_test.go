@@ -2,18 +2,16 @@ package test
 
 import (
 	"context"
-	"log/slog"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
 	redisgo "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
-	"github.com/handcoding-labs/redis-stream-client-go/configs"
 	"github.com/handcoding-labs/redis-stream-client-go/impl"
 	"github.com/handcoding-labs/redis-stream-client-go/notifs"
+	"github.com/handcoding-labs/redis-stream-client-go/types/errs"
 )
 
 // TestDoneInterruptsBlockedRead checks that Done interrupts the reader parked in XREADGROUP with
@@ -70,17 +68,18 @@ func TestStoppedConsumerDoesNotSwallowNextMessage(t *testing.T) {
 	require.NoError(t, live.Done(ctx))
 }
 
-// TestDoneFallsBackWhenClientUnblockIsDenied checks that a user who may not run CLIENT UNBLOCK still
-// gets a working client whose Done returns within the bounded read block.
-func TestDoneFallsBackWhenClientUnblockIsDenied(t *testing.T) {
+// TestInitFailsWhenClientUnblockIsDenied checks that Init refuses to start, before changing any
+// server config, when the Redis user may not run CLIENT UNBLOCK.
+func TestInitFailsWhenClientUnblockIsDenied(t *testing.T) {
 	ctx := context.TODO()
 	redisContainer := setupSuite(t)
 	if redisContainer.isCluster() {
-		t.Skip("ACL users are per node; the fallback path is the same in cluster mode")
+		t.Skip("ACL users are per node; the check is the same in cluster mode")
 	}
 
 	admin := newRedisClient(redisContainer)
-	defer func() { _ = admin.Close() }()
+	// close admin after the cleanup below has deleted the user (cleanups run last-in, first-out)
+	t.Cleanup(func() { _ = admin.Close() })
 	// go-redis only authenticates when a password is set, so the user needs one
 	const user, password = "rsc-no-unblock", "rsc-no-unblock-pass"
 	require.NoError(t, admin.Do(ctx, "ACL", "SETUSER", user, "reset", "on", ">"+password, "~*", "&*", "+@all", "-client|unblock").Err())
@@ -90,37 +89,13 @@ func TestDoneFallsBackWhenClientUnblockIsDenied(t *testing.T) {
 		}
 	})
 
-	var logs []string
-	capture := &captureHandler{output: &logs}
-
-	_ = os.Setenv("POD_NAME", "done-fallback")
+	_ = os.Setenv("POD_NAME", "init-no-unblock")
 	rc := redisgo.NewClient(&redisgo.Options{Addr: redisContainer.addr, Username: user, Password: password})
 	defer func() { _ = rc.Close() }()
 
-	consumer, err := impl.NewRedisStreamClient(rc, "consumer",
-		impl.WithForceConfigOverride(), impl.WithLogger(slog.New(capture)))
+	consumer, err := impl.NewRedisStreamClient(rc, "consumer", impl.WithForceConfigOverride())
 	require.NoError(t, err)
 
-	opChan, err := consumer.Init(ctx)
-	require.NoError(t, err)
-	time.Sleep(500 * time.Millisecond)
-
-	done := make(chan error, 1)
-	go func() { done <- consumer.Done(ctx) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(configs.DefaultLBSReadBlock + 2*time.Second):
-		t.Fatal("Done did not return within the bounded read block")
-	}
-	for range opChan {
-	}
-
-	fellBack := false
-	for _, m := range capture.messages() {
-		if strings.Contains(m, "CLIENT UNBLOCK is not permitted") {
-			fellBack = true
-		}
-	}
-	require.True(t, fellBack, "expected the client to log that it fell back to bounded reads")
+	_, err = consumer.Init(ctx)
+	require.ErrorIs(t, err, errs.ErrClientUnblockNotPermitted)
 }
