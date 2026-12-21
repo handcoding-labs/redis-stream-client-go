@@ -56,50 +56,34 @@ func TestIsFailoverError(t *testing.T) {
 	}
 }
 
-func retryTestClient(maxRetries int, failoverTimeout time.Duration) *RecoverableRedisStreamClient {
-	return &RecoverableRedisStreamClient{
-		logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		maxRetries:        maxRetries,
-		initialRetryDelay: 10 * time.Millisecond,
-		maxRetryDelay:     time.Minute,
-		failoverTimeout:   failoverTimeout,
-	}
+func testRetryHandler(maxRetries int, failoverTimeout time.Duration) *retryHandler {
+	return newRetryHandler(maxRetries, 10*time.Millisecond, time.Minute, failoverTimeout,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-// retryUntilGiveUp calls retryLBSRead with err until it gives up, and returns how many errors it
-// took and how long. It fails the test if the reader is not handed the error when it gives up.
-func retryUntilGiveUp(t *testing.T, r *RecoverableRedisStreamClient, err error, limit time.Duration) (int, time.Duration) {
+// retryUntilGiveUp reports err to h, waiting each returned delay, until h gives up, and returns how
+// many errors it took and how long.
+func retryUntilGiveUp(t *testing.T, h *retryHandler, err error, limit time.Duration) (int, time.Duration) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-
-	pipe := &lbsPipe{reads: make(chan lbsRead, 1), processed: make(chan struct{})}
-	backoff := lbsBackoff{delay: r.initialRetryDelay}
 	start := time.Now()
 	for n := 1; ; n++ {
-		if !r.retryLBSRead(ctx, err, pipe, &backoff) {
-			if ctx.Err() != nil {
-				t.Fatalf("still retrying after %v (%d errors)", limit, n)
-			}
-			select {
-			case read := <-pipe.reads:
-				if !errors.Is(read.err, err) {
-					t.Fatalf("reader was handed %v, want %v", read.err, err)
-				}
-			default:
-				t.Fatal("the reader gave up without handing the error to the processor")
-			}
+		delay, giveUp := h.failed(err)
+		if giveUp {
 			return n, time.Since(start)
 		}
+		if time.Since(start) > limit {
+			t.Fatalf("still retrying after %v (%d errors)", limit, n)
+		}
+		time.Sleep(delay)
 	}
 }
 
 // A hard-killed master is replaced only after the cluster notices and promotes a replica, which
 // takes longer than MaxRetries quick retries. Connection errors must be retried for FailoverTimeout.
-func TestRetryLBSReadOutlastsFailoverForConnectionErrors(t *testing.T) {
-	r := retryTestClient(1, 400*time.Millisecond)
+func TestRetryHandlerOutlastsFailoverForConnectionErrors(t *testing.T) {
+	h := testRetryHandler(1, 400*time.Millisecond)
 
-	n, elapsed := retryUntilGiveUp(t, r, connRefused, 10*time.Second)
+	n, elapsed := retryUntilGiveUp(t, h, connRefused, 10*time.Second)
 	if elapsed < 400*time.Millisecond {
 		t.Fatalf("gave up after %v, before the failover timeout of 400ms", elapsed)
 	}
@@ -108,36 +92,47 @@ func TestRetryLBSReadOutlastsFailoverForConnectionErrors(t *testing.T) {
 	}
 }
 
-func TestRetryLBSReadCountsOtherErrorsAgainstMaxRetries(t *testing.T) {
-	r := retryTestClient(2, time.Hour)
+func TestRetryHandlerCountsOtherErrorsAgainstMaxRetries(t *testing.T) {
+	h := testRetryHandler(2, time.Hour)
 
-	n, _ := retryUntilGiveUp(t, r, replyError("NOGROUP no such group"), 10*time.Second)
+	n, _ := retryUntilGiveUp(t, h, replyError("NOGROUP no such group"), 10*time.Second)
 	if n != 3 {
 		t.Fatalf("gave up on error %d, want 3 (MaxRetries 2 plus the first error)", n)
 	}
 }
 
-func TestRetryLBSReadNegativeFailoverTimeoutCountsConnectionErrors(t *testing.T) {
-	r := retryTestClient(2, -1)
+func TestRetryHandlerNegativeFailoverTimeoutCountsConnectionErrors(t *testing.T) {
+	h := testRetryHandler(2, -1)
 
-	n, _ := retryUntilGiveUp(t, r, connRefused, 10*time.Second)
+	n, _ := retryUntilGiveUp(t, h, connRefused, 10*time.Second)
 	if n != 3 {
 		t.Fatalf("gave up on error %d, want 3 (MaxRetries 2 plus the first error)", n)
 	}
 }
 
 // Once the backoff has grown, a failover error must still be retried within maxFailoverRetryDelay,
-// so the reader finds the promoted replica soon after the failover.
-func TestRetryLBSReadCapsDelayDuringFailover(t *testing.T) {
-	r := retryTestClient(-1, time.Hour)
-	backoff := lbsBackoff{delay: 30 * time.Second}
+// so the reader finds the promoted replica soon after the failover; other errors keep the backoff.
+func TestRetryHandlerCapsDelayDuringFailover(t *testing.T) {
+	h := testRetryHandler(-1, time.Hour)
+	h.delay = 30 * time.Second
 
-	start := time.Now()
-	if !r.retryLBSRead(context.Background(), connRefused, &lbsPipe{reads: make(chan lbsRead, 1)}, &backoff) {
-		t.Fatal("retryLBSRead gave up")
+	if delay, giveUp := h.failed(connRefused); giveUp || delay != maxFailoverRetryDelay {
+		t.Fatalf("failover error: delay %v, giveUp %v; want %v and a retry", delay, giveUp, maxFailoverRetryDelay)
 	}
-	if elapsed := time.Since(start); elapsed > maxFailoverRetryDelay+500*time.Millisecond {
-		t.Fatalf("waited %v before retrying, want at most %v", elapsed, maxFailoverRetryDelay)
+	if delay, giveUp := h.failed(replyError("NOGROUP no such group")); giveUp || delay != time.Minute {
+		t.Fatalf("other error: delay %v, giveUp %v; want the backoff, capped at MaxRetryDelay", delay, giveUp)
+	}
+}
+
+func TestRetryHandlerSucceededStartsANewRun(t *testing.T) {
+	h := testRetryHandler(1, time.Hour)
+
+	if _, giveUp := h.failed(replyError("NOGROUP no such group")); giveUp {
+		t.Fatal("gave up on the first error")
+	}
+	h.succeeded()
+	if delay, giveUp := h.failed(replyError("NOGROUP no such group")); giveUp || delay != h.initialDelay {
+		t.Fatalf("after a success: delay %v, giveUp %v; want a new run starting at %v", delay, giveUp, h.initialDelay)
 	}
 }
 
@@ -200,9 +195,9 @@ func TestLBSNodeClientReturnsClusterErrors(t *testing.T) {
 	}
 	defer r.notificationBroker.Close()
 
-	node, err := r.lbsNodeClient(context.Background())
+	node, err := r.newLBSReader().nodeClient(context.Background())
 	if err == nil {
-		t.Fatalf("lbsNodeClient returned %v with no error for an unreachable cluster", node)
+		t.Fatalf("nodeClient returned %v with no error for an unreachable cluster", node)
 	}
 }
 
@@ -219,7 +214,7 @@ func TestReadLBSHandsErrorToProcessorAfterFailoverTimeout(t *testing.T) {
 	defer cancel()
 	pipe := newLBSPipe()
 	start := time.Now()
-	go r.readLBS(ctx, pipe)
+	go r.newLBSReader().run(ctx, pipe)
 
 	select {
 	case read := <-pipe.reads:
@@ -243,7 +238,7 @@ func TestReadLBSHandsErrorToProcessorAfterFailoverTimeout(t *testing.T) {
 	}
 }
 
-func TestProcessLBSStreamTerminatesOnReaderExit(t *testing.T) {
+func TestLBSProcessorTerminatesOnReaderExit(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		send     func(chan<- lbsRead)
@@ -253,18 +248,29 @@ func TestProcessLBSStreamTerminatesOnReaderExit(t *testing.T) {
 		{"reader exited", func(reads chan<- lbsRead) { close(reads) }, "context done"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			r := unreachableClient(t)
-			pipe := &lbsPipe{reads: make(chan lbsRead), processed: make(chan struct{}, 1)}
+			sent := make(chan notifs.RecoverableRedisNotification, 1)
+			p := &lbsProcessor{
+				process: func(context.Context, []redis.XStream) error {
+					t.Error("processor processed a batch, but none was handed over")
+					return nil
+				},
+				notify: func(_ context.Context, n notifs.RecoverableRedisNotification) bool {
+					sent <- n
+					return true
+				},
+				logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			pipe := newLBSPipe()
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				r.processLBSStream(context.Background(), pipe)
+				p.run(context.Background(), pipe)
 			}()
 
 			tt.send(pipe.reads)
 
 			select {
-			case n := <-r.notificationBroker.Output():
+			case n := <-sent:
 				if n.Type != notifs.StreamTerminated || n.AdditionalInfo["info"] != tt.wantInfo {
 					t.Fatalf("notification = %+v, want StreamTerminated with info %q", n, tt.wantInfo)
 				}
@@ -277,5 +283,38 @@ func TestProcessLBSStreamTerminatesOnReaderExit(t *testing.T) {
 				t.Fatal("processor did not exit")
 			}
 		})
+	}
+}
+
+// The processor processes each batch and tells the reader when it is done, so the reader can read
+// the next one.
+func TestLBSProcessorMarksEachBatchProcessed(t *testing.T) {
+	var processed int
+	p := &lbsProcessor{
+		process: func(_ context.Context, streams []redis.XStream) error {
+			processed += len(streams)
+			return nil
+		},
+		notify: func(context.Context, notifs.RecoverableRedisNotification) bool { return true },
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pipe := newLBSPipe()
+	go p.run(ctx, pipe)
+
+	for i := range 2 {
+		if !pipe.handoff(ctx, lbsRead{streams: []redis.XStream{{Stream: "lbs"}}}) {
+			t.Fatalf("batch %d not taken", i)
+		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+		ok := pipe.awaitProcessed(waitCtx)
+		waitCancel()
+		if !ok {
+			t.Fatalf("batch %d not marked processed", i)
+		}
+	}
+	if processed != 2 {
+		t.Fatalf("processed %d batches, want 2", processed)
 	}
 }

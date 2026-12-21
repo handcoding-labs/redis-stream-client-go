@@ -53,7 +53,7 @@ Total: 4 + N goroutines (where N = number of active streams; +1 per extra master
 ```
 
 **Goroutine lifecycle:**
-- LBS Reader and Keyspace Listener live for the client's lifetime
+- LBS Reader, LBS Processor and Keyspace Listener live for the client's lifetime
 - Key Extenders spawn when a stream is assigned, exit on `DoneStream()` or lock failure
 - All goroutines clean up on `Done()` or context cancellation
 
@@ -63,7 +63,7 @@ The `NotificationBroker` is a key internal component that provides safe, synchro
 
 - **`startExtendingKey`**: Key extenders running one per stream
 - **`listenToKsp`**: Listens to Redis for pub/sub keyspace notifications
-- **`readLBSStream`**: Perpetually reads from the Load Balancer Stream
+- **`lbsProcessor`**: Takes each batch the `lbsReader` reads from the Load Balancer Stream, locks its streams and announces them. The `lbsReader` itself never sends notifications, so `Done` can interrupt its blocking read; the two are joined by an `lbsPipe`
 
 The broker pattern ensures:
 - Thread-safe writes to the output channel
@@ -81,7 +81,7 @@ The broker pattern ensures:
 └─────────────────────┘     │                     │
                             │                     │
 ┌─────────────────────┐     │                     │
-│   readLBSStream     │────▶│                     │
+│    lbsProcessor     │────▶│                     │
 └─────────────────────┘     └─────────────────────┘
 ```
 

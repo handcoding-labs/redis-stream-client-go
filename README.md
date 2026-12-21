@@ -593,7 +593,7 @@ go get github.com/handcoding-labs/redis-stream-client-go
 
 - Go 1.25.8+
 - Redis 6.0+ with keyspace notifications enabled (`notify-keyspace-events KEx`)
-- A Redis user allowed to run `CONFIG GET`, `CONFIG SET` and `CLIENT UNBLOCK` (all `@admin`)
+- A Redis user allowed to run `CONFIG GET`, `CONFIG SET`, `CLIENT ID` and `CLIENT UNBLOCK` (`@admin` and `@connection`)
 - A `*redis.Client` or `*redis.ClusterClient` (`*redis.Ring` is not supported)
 - Environment variable: `POD_NAME` or `POD_IP`
 

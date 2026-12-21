@@ -23,18 +23,20 @@ any other client type, such as `*redis.Ring`. Sentinel clients (`redis.NewFailov
 `CONFIG SET` on one shard, so lock expiries on the other shards were only recovered by the
 reconciliation scan. Use a `*redis.ClusterClient` instead.
 
-## 2. Allow the Redis user `CLIENT UNBLOCK`
+## 2. Allow the Redis user `CLIENT ID` and `CLIENT UNBLOCK`
 
-`Done` interrupts the consumer's blocking LBS read with `CLIENT UNBLOCK`. It is in the `@admin` ACL
-category, like the `CONFIG GET` and `CONFIG SET` the client already needs for keyspace notifications.
-If the user's ACL grants commands one by one, add it:
+The consumer reads the LBS stream on a dedicated connection, identified with `CLIENT ID`, and `Done`
+interrupts that read with `CLIENT UNBLOCK`. v0.5.0 needed neither. `Init` now checks both on the node
+that serves the LBS stream, before it changes any server config, and returns
+`errs.ErrClientCommandNotPermitted` if either is denied.
+
+The ACL categories differ from the `CONFIG GET` and `CONFIG SET` the client already needs for keyspace
+notifications (`@admin`): `CLIENT UNBLOCK` is in `@admin` and `@connection`, but `CLIENT ID` is only in
+`@connection`. A user granted `+@all`, or `@admin` and `@connection`, needs no change. Otherwise add:
 
 ```
-ACL SETUSER <user> +client|unblock
+ACL SETUSER <user> +client|id +client|unblock
 ```
-
-Without it the client still works: it logs a warning on shutdown, and `Done` takes up to the
-heartbeat interval (2s by default) instead of milliseconds.
 
 ## 3. There is no need to close the Redis client after `Done`
 

@@ -86,7 +86,7 @@ func TestReadLBSGivesBackMessagesReadWhileStopping(t *testing.T) {
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		r.readLBS(readerCtx, newLBSPipe())
+		r.newLBSReader().run(readerCtx, newLBSPipe())
 	}()
 
 	waitFor(t, "the reader to read the message", func() bool {

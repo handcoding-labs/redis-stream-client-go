@@ -7,19 +7,32 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// lbsRead is one result handed from the reader to the processor.
+// lbsRead is one result handed from the reader to the processor: a batch of messages, or the error
+// the reader gave up on (after maxRetries consecutive errors, or after failoverTimeout of connection
+// and failover errors).
 type lbsRead struct {
 	streams []redis.XStream
-	// err is set when the reader has given up: after maxRetries consecutive errors, or after
-	// failoverTimeout of connection and failover errors.
-	err error
+	err     error
 }
 
-// lbsPipe carries batches from the LBS reader to the processor, one at a time: the reader hands a
-// batch over and waits until the processor has finished with it before it reads again, so a consumer
-// only claims new work once it has taken the locks for the previous batch.
+// lbsPipe carries results from the LBS reader to the processor, one at a time: the reader hands a
+// batch over and waits until the processor has finished with it before it reads again.
 //
-// Every method also returns when ctx is done, so neither side can block the other on shutdown.
+// The wait is deliberate. XREADGROUP puts every message it returns in this consumer's pending list,
+// so a reader that read ahead would claim messages that this consumer has not yet locked:
+//   - other consumers, idle or not, could not get them, so work would not be spread across consumers;
+//   - if the process died, no lock expiry would announce them, and they would wait for the
+//     reconciliation scan (MinIdleTime) instead of being re-queued by keyspace notifications;
+//   - a caller that stops reading notifications would no longer slow the reader down: the broker's
+//     buffer fills, the processor blocks sending StreamAdded, and with the wait the reader stops
+//     claiming work it cannot hand out.
+//
+// Each read returns every message waiting, and the processor's cost per message is one lock and one
+// notification, so the wait does not limit throughput in practice. v0.5.0 read and processed in one
+// loop, with the same one-batch-at-a-time behavior.
+//
+// Only the reader closes reads, when it exits. Every method also returns when ctx is done, so neither
+// side can block the other on shutdown.
 type lbsPipe struct {
 	reads     chan lbsRead
 	processed chan struct{}
@@ -29,18 +42,18 @@ func newLBSPipe() *lbsPipe {
 	return &lbsPipe{reads: make(chan lbsRead), processed: make(chan struct{})}
 }
 
-// offer hands a batch to the processor. It reports false if ctx is done before the processor takes
-// it, in which case the batch is still the reader's to deal with.
-func (p *lbsPipe) offer(ctx context.Context, streams []redis.XStream) bool {
+// handoff hands a result to the processor. It reports false if ctx is done before the processor
+// takes it; for a batch, the messages are then still the reader's to deal with.
+func (p *lbsPipe) handoff(ctx context.Context, read lbsRead) bool {
 	select {
-	case p.reads <- lbsRead{streams: streams}:
+	case p.reads <- read:
 		return true
 	case <-ctx.Done():
 		return false
 	}
 }
 
-// awaitProcessed waits until the processor has finished with the batch last offered. It reports
+// awaitProcessed waits until the processor has finished with the batch last handed off. It reports
 // false if ctx is done first.
 func (p *lbsPipe) awaitProcessed(ctx context.Context) bool {
 	select {
@@ -49,19 +62,6 @@ func (p *lbsPipe) awaitProcessed(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	}
-}
-
-// fail hands the error the reader gave up on to the processor, unless ctx is done first.
-func (p *lbsPipe) fail(ctx context.Context, err error) {
-	select {
-	case p.reads <- lbsRead{err: err}:
-	case <-ctx.Done():
-	}
-}
-
-// closeReads tells the processor that the reader has exited. Only the reader calls it, once.
-func (p *lbsPipe) closeReads() {
-	close(p.reads)
 }
 
 // next waits for the reader's next result. It reports false when the processor should stop because

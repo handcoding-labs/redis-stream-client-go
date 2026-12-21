@@ -178,8 +178,12 @@ func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.
 		}
 	}
 
-	// check before changing any server config
-	if err := r.checkClientType(); err != nil {
+	// check the LBS reader's prerequisites before changing any server config
+	reader := r.newLBSReader()
+	if err := reader.checkClientType(); err != nil {
+		return nil, err
+	}
+	if err := reader.checkClientCommands(ctx); err != nil {
 		return nil, err
 	}
 
@@ -208,11 +212,12 @@ func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.
 	// read the LBS stream: the reader only runs the blocking XREADGROUP (and is interrupted on
 	// shutdown), the processor takes locks and sends notifications
 	pipe := newLBSPipe()
+	processor := r.newLBSProcessor()
 	r.reader.Go(func() {
-		r.readLBS(newCtx, pipe)
+		reader.run(newCtx, pipe)
 	})
 	r.senders.Go(func() {
-		r.processLBSStream(newCtx, pipe)
+		processor.run(newCtx, pipe)
 	})
 
 	// listen to ksp chan

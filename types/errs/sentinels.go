@@ -16,6 +16,12 @@ var (
 	// nor a *redis.ClusterClient (for example *redis.Ring): the LBS read needs a connection pinned to
 	// the node that serves the LBS stream.
 	ErrUnsupportedClientType = errors.New("redis client must be a *redis.Client or a *redis.ClusterClient")
+	// ErrClientCommandNotPermitted is returned by Init when the Redis user may not run CLIENT ID or
+	// CLIENT UNBLOCK on the node that serves the LBS stream. The LBS reader needs both: CLIENT ID to
+	// identify its dedicated connection, and CLIENT UNBLOCK to interrupt its blocking read on
+	// shutdown. CLIENT ID is in the @connection ACL category, CLIENT UNBLOCK in @admin and
+	// @connection.
+	ErrClientCommandNotPermitted = errors.New("redis user may not run CLIENT ID or CLIENT UNBLOCK")
 
 	ErrKeyspaceNotifsAllMastersFailed = errors.New("failed to enable keyspace notifications on every master")
 )
