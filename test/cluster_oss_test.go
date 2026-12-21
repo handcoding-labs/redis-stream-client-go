@@ -244,6 +244,36 @@ func pickFailoverShard(t *testing.T, cluster *redisgo.ClusterClient, score func(
 	return candidates[0]
 }
 
+// forgetBan is how long a node stays banned after CLUSTER FORGET (CLUSTER_BLACKLIST_TTL, 60s, kept in
+// whole seconds by each node), plus a margin for that rounding and for the nodes' clocks reading the
+// expiry slightly differently. While a node is banned anywhere, the cluster can drop it again.
+const forgetBan = 60*time.Second + 3*time.Second
+
+// waitForHealthyCluster waits until the cluster is settled before a test uses it. A test that breaks
+// the shared cluster and fails before repairing it, or a repair Redis undoes later (a CLUSTER FORGET
+// ban, see TestOSSClusterReinitTopologyRefusesUnsettledCluster), would otherwise fail every test that
+// follows. The wait outlasts a forget ban, so one broken test does not take the next ones with it.
+func waitForHealthyCluster(t *testing.T, r *testRedis) {
+	t.Helper()
+	cluster := r.newClusterClient(t)
+	defer cluster.Close()
+	waitUntil(t, forgetBan+30*time.Second, 200*time.Millisecond, func() (bool, string) {
+		addrs, err := clusterNodeAddrs(cluster)
+		if err != nil {
+			return false, err.Error()
+		}
+		nodes := make([]*redisgo.Client, 0, len(addrs))
+		for _, addr := range addrs {
+			nodes = append(nodes, redisgo.NewClient(&redisgo.Options{Addr: addr}))
+		}
+		ok, why := clusterSettled(nodes)
+		for _, n := range nodes {
+			_ = n.Close()
+		}
+		return ok, why
+	}, "the cluster was not healthy when the test started (an earlier test may have left it broken)")
+}
+
 // waitUntil polls cond on the test goroutine until it holds, failing the test with cond's last
 // explanation if it does not within timeout.
 func waitUntil(t testing.TB, timeout, interval time.Duration, cond func() (bool, string), what string) {
@@ -264,17 +294,34 @@ func waitUntil(t testing.TB, timeout, interval time.Duration, cond func() (bool,
 // clusterNodeClients returns a client for every node (masters and replicas) the cluster knows about.
 func clusterNodeClients(t *testing.T, cluster *redisgo.ClusterClient) []*redisgo.Client {
 	t.Helper()
-	raw, err := cluster.ClusterNodes(context.Background()).Result()
+	addrs, err := clusterNodeAddrs(cluster)
 	require.NoError(t, err)
 
-	var nodes []*redisgo.Client
+	nodes := make([]*redisgo.Client, 0, len(addrs))
+	for _, addr := range addrs {
+		nodes = append(nodes, nodeClient(t, addr))
+	}
+	return nodes
+}
+
+// clusterNodeAddrs returns the address of every node (masters and replicas) listed in CLUSTER NODES by
+// whichever node the cluster client asks.
+func clusterNodeAddrs(cluster *redisgo.ClusterClient) ([]string, error) {
+	raw, err := cluster.ClusterNodes(context.Background()).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	var addrs []string
 	for _, line := range strings.Split(raw, "\n") {
 		if f := strings.Fields(line); len(f) > 1 {
-			nodes = append(nodes, nodeClient(t, strings.SplitN(f[1], "@", 2)[0]))
+			addrs = append(addrs, strings.SplitN(f[1], "@", 2)[0])
 		}
 	}
-	require.NotEmpty(t, nodes)
-	return nodes
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("CLUSTER NODES listed no node")
+	}
+	return addrs, nil
 }
 
 // nodeView reduces one node's CLUSTER NODES output to what every node must agree on before a
@@ -657,9 +704,16 @@ func TestOSSClusterFailoverThenReinitTopology(t *testing.T) {
 // TestOSSClusterReinitTopologyRefusesUnsettledCluster runs ReinitTopology against a real cluster in
 // which the nodes disagree. A replica is told to forget the master of another shard (CLUSTER
 // FORGET), so in its view that shard's slots have no owner and it reports cluster_state:fail, while
-// the rest of the cluster is fine and the replica stays linked to its own master. ReinitTopology must
-// refuse with ErrClusterNotSettled, record the failure and leave the client as it was; once the
-// replica has learned about the master again it must succeed.
+// the replica stays linked to its own master. ReinitTopology must refuse with ErrClusterNotSettled,
+// record the failure and leave the client as it was; once the cluster has healed it must succeed.
+//
+// Since Redis 7.2 a forget does not stay on the node it was sent to: the node gossips the forgotten
+// ID with the rest of its ban, and every node that hears it (except the forgotten master and its own
+// replicas) drops the master and bans it too. Within a second the shard's slots are unowned on most
+// of the cluster, and that lasts until the ban lapses everywhere, forgetBan after the forget. A MEET
+// does not lift a ban, so the cluster can look healed for a moment right after it and then break
+// again. The cleanup therefore waits out the ban before it waits for the cluster to settle; otherwise
+// the following tests run against a cluster that is down (see the CI failures of 6, 14 and 21 Dec 2026).
 //
 // A replica taken out of the cluster altogether (CLUSTER RESET) is not the case to test: CLUSTER SLOTS
 // stops listing it, so the client no longer sees it, and replicas do not publish expired events anyway.
@@ -699,6 +753,7 @@ func TestOSSClusterReinitTopologyRefusesUnsettledCluster(t *testing.T) {
 	// rejoin makes the replica learn the master again. It is registered as a cleanup first so that a
 	// failure part-way never leaves the shared cluster broken for the tests that follow.
 	rejoined := false
+	var forgotAt time.Time
 	rejoin := func() {
 		if rejoined {
 			return
@@ -706,15 +761,19 @@ func TestOSSClusterReinitTopologyRefusesUnsettledCluster(t *testing.T) {
 		rejoined = true
 		host, port, serr := net.SplitHostPort(shards[1].master)
 		require.NoError(t, serr)
-		// MEET is asynchronous, and the replica re-learns the slots from the master's gossip. Redis bans
-		// a forgotten node for 60s, and the cluster can stay down until the ban lapses, so the wait
-		// must clearly outlast it.
+		// Until the ban has lapsed on every node, any of them may still drop the master again, so a
+		// settled cluster before that proves nothing. Wait it out first.
+		if !forgotAt.IsZero() {
+			time.Sleep(time.Until(forgotAt.Add(forgetBan)))
+		}
+		// MEET is asynchronous, and the nodes re-learn the slots from the master's gossip.
 		require.NoError(t, victim.Do(ctx, "CLUSTER", "MEET", host, port).Err())
-		waitUntil(t, 120*time.Second, 200*time.Millisecond, func() (bool, string) { return clusterSettled(nodes) },
-			"the cluster did not settle after the replica was told about the master again")
+		waitUntil(t, 60*time.Second, 200*time.Millisecond, func() (bool, string) { return clusterSettled(nodes) },
+			"the cluster did not settle after the ban on the forgotten master lapsed")
 	}
 	t.Cleanup(rejoin)
 
+	forgotAt = time.Now()
 	require.NoError(t, victim.Do(ctx, "CLUSTER", "FORGET", forgottenID).Err())
 	info, err := victim.ClusterInfo(ctx).Result()
 	require.NoError(t, err)
