@@ -76,15 +76,30 @@ func (c *lbsConn) close() {
 }
 
 // checkClientType verifies at Init that the Redis client can pin the LBS read to the node that
-// serves the LBS stream, which shutdown needs to interrupt the read with CLIENT UNBLOCK.
+// serves the LBS stream, which shutdown needs to interrupt the read with CLIENT UNBLOCK, and that its
+// connection pool has room for that pinned connection and at least one more.
 func (lr *lbsReader) checkClientType() error {
-	switch lr.client.(type) {
-	case *redis.Client, *redis.ClusterClient:
-		return nil
+	var poolSize int
+	switch c := lr.client.(type) {
+	case *redis.Client:
+		poolSize = c.Options().PoolSize
+	case *redis.ClusterClient:
+		poolSize = c.Options().PoolSize // per node
 	default:
 		return errs.ErrUnsupportedClientType
 	}
+
+	// the reader holds one pooled connection for as long as it runs (see openConn), so the pool needs
+	// at least one more for everything else
+	if poolSize < minPoolSize {
+		return fmt.Errorf("%w (PoolSize is %d)", errs.ErrPoolTooSmall, poolSize)
+	}
+	return nil
 }
+
+// minPoolSize is the smallest connection pool Init accepts: one connection for the LBS reader and at
+// least one for everything else.
+const minPoolSize = 2
 
 // checkClientCommands verifies at Init, on the node that serves the LBS stream, that the Redis user
 // may run CLIENT ID and CLIENT UNBLOCK. The reader needs CLIENT ID to open its connection at all, and

@@ -69,9 +69,6 @@ func TestStoppedConsumerDoesNotSwallowNextMessage(t *testing.T) {
 	require.NoError(t, live.Done(ctx))
 }
 
-// TestDoneWhenClientUnblockIsDenied checks what a Redis user that may not run CLIENT UNBLOCK gets:
-// Init still succeeds, and Done, which cannot interrupt the read, returns once the read's block
-// (the heartbeat interval) ends, after logging why.
 // TestInitFailsWhenClientCommandIsDenied checks that Init fails, before it changes any server
 // config, when the Redis user may not run a command the LBS reader needs. Without CLIENT ID the
 // reader cannot open its connection, and CLIENT ID is only in @connection, so passing the

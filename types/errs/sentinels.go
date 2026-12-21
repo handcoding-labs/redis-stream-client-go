@@ -22,6 +22,11 @@ var (
 	// shutdown. CLIENT ID is in the @connection ACL category, CLIENT UNBLOCK in @admin and
 	// @connection.
 	ErrClientCommandNotPermitted = errors.New("redis user may not run CLIENT ID or CLIENT UNBLOCK")
+	// ErrPoolTooSmall is returned by Init when the Redis client's connection pool (per node, for a
+	// *redis.ClusterClient) holds fewer than two connections. The LBS reader keeps one connection for
+	// its blocking read until the client stops, so a pool of one leaves none for taking locks,
+	// acknowledging messages or the reconciliation scan.
+	ErrPoolTooSmall = errors.New("redis client's PoolSize must be at least 2: the LBS reader keeps one connection")
 
 	ErrKeyspaceNotifsAllMastersFailed = errors.New("failed to enable keyspace notifications on every master")
 )

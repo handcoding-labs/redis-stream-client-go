@@ -23,6 +23,11 @@ any other client type, such as `*redis.Ring`. Sentinel clients (`redis.NewFailov
 `CONFIG SET` on one shard, so lock expiries on the other shards were only recovered by the
 reconciliation scan. Use a `*redis.ClusterClient` instead.
 
+The pinned connection comes from the client's connection pool and is kept until the client stops, so
+`Init` also returns `errs.ErrPoolTooSmall` when `PoolSize` (per node for a cluster client) is below 2.
+Only a pool set to 1 on purpose is affected; go-redis's default is 10 per CPU (5 per CPU per node for
+a cluster client).
+
 ## 2. Allow the Redis user `CLIENT ID` and `CLIENT UNBLOCK`
 
 The consumer reads the LBS stream on a dedicated connection, identified with `CLIENT ID`, and `Done`

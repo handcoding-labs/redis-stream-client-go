@@ -30,9 +30,10 @@ const (
 // RetryConfig holds all retry-related configuration
 type RetryConfig struct {
 	// MaxRetries is the maximum number of retry attempts
-	// -1 => unlimited retries
+	// -1 => unlimited retries for errors counted against MaxRetries
 	// 0 => no retries, fail immediately
 	// >0 => specific number of retry attempts
+	// Connection and failover errors use FailoverTimeout instead, unless it is negative.
 	MaxRetries int
 
 	// InitialRetryDelay is the initial delay before the first retry attempt
@@ -50,6 +51,8 @@ type RetryConfig struct {
 	// cluster-node-timeout plus a few seconds).
 	// 0 => DefaultFailoverTimeout (60s)
 	// <0 => no allowance: these errors count against MaxRetries like any other
+	// For unlimited outage retries, set MaxRetries to -1 and FailoverTimeout to a
+	// negative value.
 	FailoverTimeout time.Duration
 }
 

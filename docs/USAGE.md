@@ -58,7 +58,7 @@ client, err := rsc.NewRedisStreamClient(
         MaxRetries:        -1,                   // Default: 5
         InitialRetryDelay: 100*time.Millisecond, // Default: 100 * time.Millisecond
         MaxRetryDelay:     30*time.Second,       // Default: 30 * time.Second
-        FailoverTimeout:   60*time.Second,       // Default: 60s (0 => default, <0 => off)
+        FailoverTimeout:   60*time.Second,       // 0 means 60s; negative counts outages against MaxRetries
     }),
     rsc.WithLogger(slog.New(customHandler)),    // Optional: custom logger
 )
@@ -343,10 +343,16 @@ client that was passed in. The client is owned by the consumer of the library.
 
 The consumer reads the LBS stream with a blocking `XREADGROUP` on a dedicated connection. Canceling a
 context does not interrupt a blocking read in go-redis, so on shutdown the library sends
-`CLIENT UNBLOCK` for that connection, and the read returns at once. `Done()` returns within
-milliseconds, and once it returns no read of the stopped consumer is left parked on the server, so a
-new LBS message goes to a live consumer. Each read blocks for at most the heartbeat interval, which
-bounds `Done()` in the rare case where the unblock arrives just before the read reaches the server.
+`CLIENT UNBLOCK` for that connection, and the read returns at once. Once `Done()` returns, no read of
+the stopped consumer is left parked on the server, so a new LBS message goes to a live consumer.
+
+How long `Done()` takes is usually milliseconds, but it is not guaranteed. It also waits for:
+- the `CLIENT UNBLOCK` call itself, which is bounded only by the Redis client's own timeouts
+  (`DialTimeout`, `ReadTimeout`, `WriteTimeout`, retries);
+- the read, when the unblock arrives just before the read reaches the server or is denied: each read
+  blocks for at most the heartbeat interval (2s);
+- giving back messages the last read returned (at most 5s);
+- each `DoneStream` for the streams still held, and the delivery of notifications already queued.
 
 `CLIENT UNBLOCK` is a prerequisite; see [Redis Prerequisites](#redis-prerequisites).
 
@@ -384,6 +390,11 @@ The Redis user needs:
 The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`, because the LBS read runs on a
 connection pinned to the node that serves the LBS stream. `Init` returns
 `errs.ErrUnsupportedClientType` for other types, such as `*redis.Ring`.
+
+The reader keeps that connection, taken from the client's connection pool, until the client stops.
+`PoolSize` (per node for a `*redis.ClusterClient`) must therefore be at least 2, so that locks,
+acknowledgements and the reconciliation scan still get a connection; `Init` returns
+`errs.ErrPoolTooSmall` otherwise. go-redis's default pool is far larger.
 
 ## Error Handling
 

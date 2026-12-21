@@ -43,13 +43,14 @@ The library uses a multi-goroutine architecture:
 
 ```
 Per Client Instance:
-├── 1 × LBS Reader            - Blocking read on Load Balancer Stream
+├── 1 × LBS Reader            - Blocking read on Load Balancer Stream (dedicated pooled connection)
+├── 1 × LBS Processor         - Takes locks for each batch read and sends StreamAdded
 ├── 1 × Keyspace Listener     - Redis pub/sub for key expirations (one per master in OSS mode)
 ├── 1 × Reconciliation Scanner - Periodic XPENDING scan that re-queues dead consumers' work
 ├── 1 × Notification Broker   - Serializes notifications to output
 └── N × Key Extenders         - One per active stream (lock heartbeats)
 
-Total: 4 + N goroutines (where N = number of active streams; +1 per extra master in OSS mode)
+Total: 5 + N goroutines (where N = number of active streams; +1 per extra master in OSS mode)
 ```
 
 **Goroutine lifecycle:**

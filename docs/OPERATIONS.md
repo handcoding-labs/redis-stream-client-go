@@ -293,6 +293,12 @@ reached while they are given back, the messages stay in that consumer's pending 
 re-queues them (`MinIdleTime` plus up to one `ReconciliationInterval`). There is no duplicate
 processing.
 
+One case is not recovered: giving a message back takes three commands (`XACK`, then `XADD`, then
+`XDEL`). If the `XACK` succeeds and the `XADD` fails, or the process dies between them, the message is
+no longer pending and was not re-added, so the scan cannot find it and it is lost. The client logs
+"XADD failed after XACK" and records `RecordAckAddGap` (not when the process is killed). `reQueue` has
+the same gap; making both atomic is tracked in #159.
+
 **Solutions:**
 - Nothing is needed for an occasional occurrence.
 - Lowering `RecoveryConfig.MinIdleTime` shortens the delay, at the cost of more scan work and less
