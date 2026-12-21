@@ -261,8 +261,11 @@ func TestLBSRecoveryOfDiscontinuousStreamMessages(t *testing.T) {
 	require.Equal(t, 5, rec1.StreamProcessingStartCount(), "first consumer stream start count")
 	require.Equal(t, 2, rec1.StreamProcessingEndCount(), "first consumer stream end count due to acked streams")
 
-	// verify metrics for second consumer
-	require.Equal(t, 1, rec2.StartupRecoveryCount(), "second consumer startup")
+	// verify metrics for second consumer. Its startup scan records the startup-recovery metric only
+	// after it has re-queued every stream, so the re-queued streams can reach this consumer, and the
+	// loop above end, before the metric is recorded.
+	require.Eventually(t, func() bool { return rec2.StartupRecoveryCount() == 1 },
+		5*time.Second, 10*time.Millisecond, "second consumer startup")
 	require.GreaterOrEqual(t, rec2.LockAcquisitionCount(), 3, "second consumer lock acquisitions for recovered streams")
 	require.Equal(t, 0, rec2.LockReleaseCount(), "second consumer lock releases (none yet)")
 	require.Equal(t, 3, rec2.StreamProcessingStartCount(), "second consumer stream start count")
