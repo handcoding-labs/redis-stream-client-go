@@ -2,16 +2,18 @@ package test
 
 import (
 	"context"
+	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	redisgo "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/handcoding-labs/redis-stream-client-go/configs"
 	"github.com/handcoding-labs/redis-stream-client-go/impl"
 	"github.com/handcoding-labs/redis-stream-client-go/notifs"
-	"github.com/handcoding-labs/redis-stream-client-go/types/errs"
 )
 
 // TestDoneInterruptsBlockedRead checks that Done interrupts the reader parked in XREADGROUP with
@@ -68,13 +70,14 @@ func TestStoppedConsumerDoesNotSwallowNextMessage(t *testing.T) {
 	require.NoError(t, live.Done(ctx))
 }
 
-// TestInitFailsWhenClientUnblockIsDenied checks that Init refuses to start, before changing any
-// server config, when the Redis user may not run CLIENT UNBLOCK.
-func TestInitFailsWhenClientUnblockIsDenied(t *testing.T) {
+// TestDoneWhenClientUnblockIsDenied checks what a Redis user that may not run CLIENT UNBLOCK gets:
+// Init still succeeds, and Done, which cannot interrupt the read, returns once the read's block
+// (the heartbeat interval) ends, after logging why.
+func TestDoneWhenClientUnblockIsDenied(t *testing.T) {
 	ctx := context.TODO()
 	redisContainer := setupSuite(t)
 	if redisContainer.isCluster() {
-		t.Skip("ACL users are per node; the check is the same in cluster mode")
+		t.Skip("ACL users are per node; the shutdown path is the same in cluster mode")
 	}
 
 	admin := newRedisClient(redisContainer)
@@ -89,13 +92,36 @@ func TestInitFailsWhenClientUnblockIsDenied(t *testing.T) {
 		}
 	})
 
-	_ = os.Setenv("POD_NAME", "init-no-unblock")
+	_ = os.Setenv("POD_NAME", "done-no-unblock")
 	rc := redisgo.NewClient(&redisgo.Options{Addr: redisContainer.addr, Username: user, Password: password})
 	defer func() { _ = rc.Close() }()
 
-	consumer, err := impl.NewRedisStreamClient(rc, "consumer", impl.WithForceConfigOverride())
+	var logs []string
+	capture := &captureHandler{output: &logs}
+	consumer, err := impl.NewRedisStreamClient(rc, "consumer",
+		impl.WithForceConfigOverride(), impl.WithLogger(slog.New(capture)))
 	require.NoError(t, err)
 
-	_, err = consumer.Init(ctx)
-	require.ErrorIs(t, err, errs.ErrClientUnblockNotPermitted)
+	opChan, err := consumer.Init(ctx)
+	require.NoError(t, err)
+	waitForBlockedLBSReader(t, redisContainer, "")
+
+	done := make(chan error, 1)
+	go func() { done <- consumer.Done(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(configs.DefaultHBInterval + 2*time.Second):
+		t.Fatal("Done did not return within the read's block")
+	}
+	for range opChan {
+	}
+
+	warned := false
+	for _, m := range capture.messages() {
+		if strings.Contains(m, "CLIENT UNBLOCK for the LBS reader failed") {
+			warned = true
+		}
+	}
+	require.True(t, warned, "expected a warning that CLIENT UNBLOCK failed")
 }

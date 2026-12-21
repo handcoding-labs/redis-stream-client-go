@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -175,14 +176,21 @@ func TestOSSClusterLBSReaderSurvivesHardKillOfMaster(t *testing.T) {
 	const lbsKey = "consumer-input"
 	slot, err := cluster.ClusterKeySlot(ctx, lbsKey).Result()
 	require.NoError(t, err)
+	// Right after the cluster is created, the node asked may not list the shard's replica yet, so
+	// wait for it rather than checking once.
 	var shard clusterShard
-	for _, s := range clusterShards(t, cluster) {
-		if int(slot) >= s.start && int(slot) <= s.end {
-			shard = s
+	waitUntil(t, 30*time.Second, 200*time.Millisecond, func() (bool, string) {
+		shard = clusterShard{}
+		for _, s := range clusterShards(t, cluster) {
+			if int(slot) >= s.start && int(slot) <= s.end {
+				shard = s
+			}
 		}
-	}
-	require.NotEmpty(t, shard.master, "no shard serves slot %d", slot)
-	require.NotEmpty(t, shard.replicas, "the LBS shard needs a replica to fail over to")
+		if shard.master == "" {
+			return false, fmt.Sprintf("no shard serves slot %d", slot)
+		}
+		return len(shard.replicas) > 0, "the LBS shard has no replica to fail over to"
+	}, "the LBS shard and its replica")
 	master, replica := nodeClient(t, shard.master), nodeClient(t, shard.replicas[0])
 	victim := captureRestartableNode(t, master)
 

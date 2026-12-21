@@ -15,7 +15,6 @@ import (
 
 	"github.com/handcoding-labs/redis-stream-client-go/configs"
 	"github.com/handcoding-labs/redis-stream-client-go/notifs"
-	"github.com/handcoding-labs/redis-stream-client-go/types/errs"
 )
 
 // replyError is a reply from the server, as go-redis reports one.
@@ -74,16 +73,16 @@ func retryUntilGiveUp(t *testing.T, r *RecoverableRedisStreamClient, err error, 
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 
-	reads := make(chan lbsRead, 1)
+	pipe := &lbsPipe{reads: make(chan lbsRead, 1), processed: make(chan struct{})}
 	backoff := lbsBackoff{delay: r.initialRetryDelay}
 	start := time.Now()
 	for n := 1; ; n++ {
-		if !r.retryLBSRead(ctx, err, reads, &backoff) {
+		if !r.retryLBSRead(ctx, err, pipe, &backoff) {
 			if ctx.Err() != nil {
 				t.Fatalf("still retrying after %v (%d errors)", limit, n)
 			}
 			select {
-			case read := <-reads:
+			case read := <-pipe.reads:
 				if !errors.Is(read.err, err) {
 					t.Fatalf("reader was handed %v, want %v", read.err, err)
 				}
@@ -134,7 +133,7 @@ func TestRetryLBSReadCapsDelayDuringFailover(t *testing.T) {
 	backoff := lbsBackoff{delay: 30 * time.Second}
 
 	start := time.Now()
-	if !r.retryLBSRead(context.Background(), connRefused, make(chan lbsRead, 1), &backoff) {
+	if !r.retryLBSRead(context.Background(), connRefused, &lbsPipe{reads: make(chan lbsRead, 1)}, &backoff) {
 		t.Fatal("retryLBSRead gave up")
 	}
 	if elapsed := time.Since(start); elapsed > maxFailoverRetryDelay+500*time.Millisecond {
@@ -184,21 +183,6 @@ func unreachableClient(t *testing.T, opts ...RecoverableRedisOption) *Recoverabl
 	return r
 }
 
-// A connection error during the Init check must not be reported as CLIENT UNBLOCK being denied:
-// the caller would then go and change ACLs for an outage.
-func TestCheckClientUnblockReportsConnectionErrorsAsRedisErrors(t *testing.T) {
-	r := unreachableClient(t)
-
-	err := r.checkClientUnblock(context.Background())
-	if errors.Is(err, errs.ErrClientUnblockNotPermitted) {
-		t.Fatalf("connection error reported as ErrClientUnblockNotPermitted: %v", err)
-	}
-	var redisErr *errs.RedisErr
-	if !errors.As(err, &redisErr) || redisErr.Op != errs.OpCheckClientUnblock {
-		t.Fatalf("checkClientUnblock error = %v, want a RedisErr for %q", err, errs.OpCheckClientUnblock)
-	}
-}
-
 func TestLBSNodeClientReturnsClusterErrors(t *testing.T) {
 	t.Setenv(configs.PodName, "cluster-unreachable")
 	cc := redis.NewClusterClient(&redis.ClusterOptions{
@@ -233,12 +217,12 @@ func TestReadLBSHandsErrorToProcessorAfterFailoverTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	reads := make(chan lbsRead)
+	pipe := newLBSPipe()
 	start := time.Now()
-	go r.readLBS(ctx, reads, make(chan struct{}))
+	go r.readLBS(ctx, pipe)
 
 	select {
-	case read := <-reads:
+	case read := <-pipe.reads:
 		if read.err == nil || !isFailoverError(read.err) {
 			t.Fatalf("reader handed %+v, want its connection error", read)
 		}
@@ -250,7 +234,7 @@ func TestReadLBSHandsErrorToProcessorAfterFailoverTimeout(t *testing.T) {
 	}
 
 	select {
-	case _, ok := <-reads:
+	case _, ok := <-pipe.reads:
 		if ok {
 			t.Fatal("reader sent another result after giving up")
 		}
@@ -270,14 +254,14 @@ func TestProcessLBSStreamTerminatesOnReaderExit(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := unreachableClient(t)
-			reads := make(chan lbsRead)
+			pipe := &lbsPipe{reads: make(chan lbsRead), processed: make(chan struct{}, 1)}
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				r.processLBSStream(context.Background(), reads, make(chan struct{}, 1))
+				r.processLBSStream(context.Background(), pipe)
 			}()
 
-			tt.send(reads)
+			tt.send(pipe.reads)
 
 			select {
 			case n := <-r.notificationBroker.Output():

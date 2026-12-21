@@ -83,11 +83,10 @@ func TestReadLBSGivesBackMessagesReadWhileStopping(t *testing.T) {
 	// as when the processor has already exited on shutdown.
 	readerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	reads := make(chan lbsRead)
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		r.readLBS(readerCtx, reads, make(chan struct{}))
+		r.readLBS(readerCtx, newLBSPipe())
 	}()
 
 	waitFor(t, "the reader to read the message", func() bool {

@@ -1,8 +1,75 @@
-# Migration Guide: Redis Cluster support (#60)
+# Migration Guide
 
-This release replaces the `XCLAIM`/`XAUTOCLAIM` recovery mechanism with a cluster-safe
-`XACK` + `XADD` reconciliation scan, adds OSS Redis Cluster support, and introduces a `_retry_count`
-field with dead-letter-queue (DLQ) routing. This guide lists the changes you need to make.
+This guide lists the changes needed when upgrading. Release notes for every version are on the
+[GitHub releases page](https://github.com/handcoding-labs/redis-stream-client-go/releases).
+
+- [Upgrading from v0.5.0](#upgrading-from-v050)
+- [Upgrading from v0.4.x to v0.5.0](#upgrading-from-v04x-to-v050): Redis Cluster support
+
+---
+
+# Upgrading from v0.5.0
+
+These changes are not yet in a release.
+
+## 1. The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`
+
+The consumer reads the LBS stream on a connection pinned to the node that serves it, so that `Done`
+can interrupt the read with `CLIENT UNBLOCK`. `Init` now returns `errs.ErrUnsupportedClientType` for
+any other client type, such as `*redis.Ring`. Sentinel clients (`redis.NewFailoverClient` and
+`redis.NewFailoverClusterClient`) return these types and are supported.
+
+`*redis.Ring` never fully worked: it subscribes to keyspace notifications on one shard and applies
+`CONFIG SET` on one shard, so lock expiries on the other shards were only recovered by the
+reconciliation scan. Use a `*redis.ClusterClient` instead.
+
+## 2. Allow the Redis user `CLIENT UNBLOCK`
+
+`Done` interrupts the consumer's blocking LBS read with `CLIENT UNBLOCK`. It is in the `@admin` ACL
+category, like the `CONFIG GET` and `CONFIG SET` the client already needs for keyspace notifications.
+If the user's ACL grants commands one by one, add it:
+
+```
+ACL SETUSER <user> +client|unblock
+```
+
+Without it the client still works: it logs a warning on shutdown, and `Done` takes up to the
+heartbeat interval (2s by default) instead of milliseconds.
+
+## 3. There is no need to close the Redis client after `Done`
+
+v0.5.0's documentation advised closing the Redis client after `Done`, so that the stopped consumer's
+blocking read could not be handed a new message. `Done` now interrupts that read and waits for it,
+and gives back messages it read while stopping, so this is no longer needed. `Done` still does not
+close the Redis client that was passed in; the client is owned by the consumer of the library.
+
+## 4. Connection and failover errors on the LBS read have their own timeout
+
+Connection errors and the replies a node sends during a failover (`CLUSTERDOWN`, `TRYAGAIN`, `MOVED`,
+`ASK`, `LOADING`, `READONLY`, `MASTERDOWN`) no longer count against `RetryConfig.MaxRetries`. The
+reader retries them until they have lasted the new `RetryConfig.FailoverTimeout` (default 60s), so a
+consumer rides out a failover after a master dies. Two consequences:
+
+- A Redis that stays down now leads to `StreamTerminated` after about 60s instead of about 3s.
+- Set `FailoverTimeout` above the time your deployment takes to promote a replica (for a Redis
+  Cluster, roughly `cluster-node-timeout` plus a few seconds), or to a negative value to count these
+  errors against `MaxRetries` as before.
+
+## 5. `NotificationBroker` moved to an internal package
+
+The broker that owns the output channel can no longer be created or closed outside the client
+([#123](https://github.com/handcoding-labs/redis-stream-client-go/issues/123)).
+`notifs.NewNotificationBroker`, `notifs.ErrContextDone` and `notifs.ErrAlreadyClosed` are removed.
+Read notifications from the channel `Init` returns. The notification types
+(`RecoverableRedisNotification`, `LBSInfo`, `LBSInputMessage`) stay in `notifs`.
+
+---
+
+# Upgrading from v0.4.x to v0.5.0
+
+v0.5.0 replaces the `XCLAIM`/`XAUTOCLAIM` recovery mechanism with a cluster-safe `XACK` + `XADD`
+reconciliation scan, adds OSS Redis Cluster support (#60), and introduces a `_retry_count` field with
+dead-letter-queue (DLQ) routing.
 
 ## 1. Minimum Redis version
 

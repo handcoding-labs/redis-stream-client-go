@@ -374,8 +374,8 @@ notify-keyspace-events KEx
 The Redis user needs `CONFIG GET` and `CONFIG SET` (to apply the keyspace config) and `CLIENT UNBLOCK`
 (to interrupt the blocking LBS read on shutdown). All three are in the `@admin` ACL category. If the
 user's ACL grants commands one by one, allow `client|unblock` as well, for example with
-`ACL SETUSER <user> +client|unblock`. `Init` checks this before changing any server config and returns
-`errs.ErrClientUnblockNotPermitted` if it is denied.
+`ACL SETUSER <user> +client|unblock`. Without `CLIENT UNBLOCK` the client still works, but it logs a
+warning on shutdown and `Done()` takes up to the heartbeat interval instead of milliseconds.
 
 The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`, because the LBS read runs on a
 connection pinned to the node that serves the LBS stream. `Init` returns

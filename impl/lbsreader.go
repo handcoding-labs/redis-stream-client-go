@@ -3,7 +3,6 @@ package impl
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -24,14 +23,6 @@ import (
 // simply abandoned would stay parked in XREADGROUP and be handed the next LBS message, which nothing
 // would process until the reconciliation scan recovered it.
 
-// lbsRead is one result handed from the reader to the processor.
-type lbsRead struct {
-	streams []redis.XStream
-	// err is set when the reader has given up: after maxRetries consecutive errors, or after
-	// failoverTimeout of connection and failover errors.
-	err error
-}
-
 // lbsConn is the dedicated connection the reader issues XREADGROUP on.
 type lbsConn struct {
 	conn *redis.Conn
@@ -51,7 +42,8 @@ func (c *lbsConn) close() {
 }
 
 // lbsNodeClient returns a client for the node that serves the LBS stream. Init rejects client
-// types that cannot pin one (for example *redis.Ring), so the default case is not reached there.
+// types that cannot pin one (for example *redis.Ring; see checkClientType), so the default case is
+// not reached after Init.
 func (r *RecoverableRedisStreamClient) lbsNodeClient(ctx context.Context) (*redis.Client, error) {
 	switch c := r.redisClient.(type) {
 	case *redis.Client:
@@ -63,33 +55,15 @@ func (r *RecoverableRedisStreamClient) lbsNodeClient(ctx context.Context) (*redi
 	}
 }
 
-// checkClientUnblock verifies at Init that the Redis user may run CLIENT UNBLOCK, which shutdown
-// needs to interrupt the reader. CLIENT UNBLOCK on a connection that is not blocked returns 0.
-func (r *RecoverableRedisStreamClient) checkClientUnblock(ctx context.Context) error {
-	node, err := r.lbsNodeClient(ctx)
-	if err != nil {
-		return err
+// checkClientType verifies at Init that the Redis client can pin the LBS read to the node that
+// serves the LBS stream, which shutdown needs to interrupt the read with CLIENT UNBLOCK.
+func (r *RecoverableRedisStreamClient) checkClientType() error {
+	switch r.redisClient.(type) {
+	case *redis.Client, *redis.ClusterClient:
+		return nil
+	default:
+		return errs.ErrUnsupportedClientType
 	}
-
-	conn := node.Conn()
-	defer func() { _ = conn.Close() }()
-
-	id, err := conn.ClientID(ctx).Result()
-	if err != nil {
-		return errs.NewRedisError(errs.OpCheckClientUnblock, err)
-	}
-
-	if err := conn.ClientUnblock(ctx, id).Err(); err != nil {
-		// a reply from the server (NOPERM, or an unknown command where it is renamed or disabled)
-		// means the command cannot be used; anything else is a connection problem
-		var redisErr redis.Error
-		if errors.As(err, &redisErr) {
-			return fmt.Errorf("%w: %w", errs.ErrClientUnblockNotPermitted, err)
-		}
-		return errs.NewRedisError(errs.OpCheckClientUnblock, err)
-	}
-
-	return nil
 }
 
 // openLBSConn opens a dedicated connection to the node serving the LBS stream and arranges for
@@ -126,12 +100,11 @@ func (r *RecoverableRedisStreamClient) openLBSConn(ctx context.Context) (_ *lbsC
 	return &lbsConn{conn: conn, stop: stop, unblocked: unblocked}, nil
 }
 
-// readLBS runs the blocking read on the LBS stream and hands every result to the processor,
-// waiting for the processor to finish with it before reading again, so a consumer only claims new
-// work once it has taken the locks for the previous batch. It never sends notifications, and it
-// closes reads when it exits.
-func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<- lbsRead, processed <-chan struct{}) {
-	defer close(reads)
+// readLBS runs the blocking read on the LBS stream and hands every result to the processor through
+// pipe, one batch at a time (see lbsPipe). It never sends notifications, and it closes the pipe's
+// reads when it exits.
+func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, pipe *lbsPipe) {
+	defer pipe.closeReads()
 
 	var conn *lbsConn
 	defer func() {
@@ -162,7 +135,7 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 				conn.close()
 				conn = nil
 			}
-			if r.retryLBSRead(ctx, err, reads, &backoff) {
+			if r.retryLBSRead(ctx, err, pipe, &backoff) {
 				continue
 			}
 			return
@@ -181,7 +154,7 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 			continue
 		}
 
-		if !r.handOverLBSRead(ctx, res, reads, processed) {
+		if !r.handOverLBSRead(ctx, res, pipe) {
 			return
 		}
 	}
@@ -194,26 +167,12 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 // UNBLOCK was sent, or the read reached the server after the cancellation. If the processor has not
 // taken them, nothing will process them, so they are given back rather than stranded in this
 // consumer's pending list.
-func (r *RecoverableRedisStreamClient) handOverLBSRead(ctx context.Context, res []redis.XStream,
-	reads chan<- lbsRead, processed <-chan struct{}) bool {
-	if r.isContextDone(ctx) {
+func (r *RecoverableRedisStreamClient) handOverLBSRead(ctx context.Context, res []redis.XStream, pipe *lbsPipe) bool {
+	if r.isContextDone(ctx) || !pipe.offer(ctx, res) {
 		r.handBackLBSMessages(res)
 		return false
 	}
-
-	select {
-	case reads <- lbsRead{streams: res}:
-	case <-ctx.Done():
-		r.handBackLBSMessages(res)
-		return false
-	}
-
-	select {
-	case <-processed:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return pipe.awaitProcessed(ctx)
 }
 
 // handBackTimeout bounds how long a stopping reader spends giving back messages it read but will
@@ -349,7 +308,7 @@ func isFailoverError(err error) bool {
 // master is only replaced once the cluster has noticed (cluster-node-timeout) and promoted a
 // replica, which takes far longer than a handful of quick retries. Other errors count against
 // maxRetries.
-func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err error, reads chan<- lbsRead,
+func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err error, pipe *lbsPipe,
 	backoff *lbsBackoff) bool {
 	// A dedicated connection bypasses the cluster client's own MOVED handling, so ask it to refresh
 	// the topology now; the reload runs in the background and finishes well within the retry delay.
@@ -396,53 +355,44 @@ func (r *RecoverableRedisStreamClient) retryLBSRead(ctx context.Context, err err
 	}
 
 	if giveUp {
-		select {
-		case reads <- lbsRead{err: err}:
-		case <-ctx.Done():
-		}
+		pipe.fail(ctx, err)
 		return false
 	}
 
 	// sleep before retrying, with exponential backoff
-	select {
-	case <-ctx.Done():
+	if !sleepUnlessDone(ctx, delay) {
 		return false
-	case <-time.After(delay):
-		backoff.delay = min(backoff.delay*2, r.maxRetryDelay)
-		return true
 	}
+	backoff.delay = min(backoff.delay*2, r.maxRetryDelay)
+	return true
 }
 
 // processLBSStream takes each batch from the reader, acquires locks and notifies the caller. It is
 // the only LBS goroutine that sends notifications.
-func (r *RecoverableRedisStreamClient) processLBSStream(ctx context.Context, reads <-chan lbsRead,
-	processed chan<- struct{}) {
+func (r *RecoverableRedisStreamClient) processLBSStream(ctx context.Context, pipe *lbsPipe) {
 	for {
-		select {
-		case <-ctx.Done():
-			r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif("context done"))
+		read, ok := pipe.next(ctx)
+		if !ok {
+			r.sendStreamTerminated(ctx, "context done")
 			return
-		case read, ok := <-reads:
-			if !ok {
-				// the reader only exits without an error when the context is done
-				r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif("context done"))
-				return
-			}
-			if read.err != nil {
-				r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif(read.err.Error()))
-				return
-			}
-			if err := r.processLBSMessages(ctx, read.streams, r.rs); err != nil {
-				r.logger.Error("fatal error while processing lbs messages", "error", err)
-				r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif(err.Error()))
-				return
-			}
-			select {
-			case processed <- struct{}{}:
-			case <-ctx.Done():
-				r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif("context done"))
-				return
-			}
+		}
+		if read.err != nil {
+			r.sendStreamTerminated(ctx, read.err.Error())
+			return
+		}
+		if err := r.processLBSMessages(ctx, read.streams, r.rs); err != nil {
+			r.logger.Error("fatal error while processing lbs messages", "error", err)
+			r.sendStreamTerminated(ctx, err.Error())
+			return
+		}
+		if !pipe.markProcessed(ctx) {
+			r.sendStreamTerminated(ctx, "context done")
+			return
 		}
 	}
+}
+
+// sendStreamTerminated tells the caller that the stream has stopped, and why.
+func (r *RecoverableRedisStreamClient) sendStreamTerminated(ctx context.Context, info string) {
+	r.notificationBroker.Send(ctx, notifs.MakeStreamTerminatedNotif(info))
 }
