@@ -181,19 +181,102 @@ func (r *RecoverableRedisStreamClient) readLBS(ctx context.Context, reads chan<-
 			continue
 		}
 
-		// If the client stops here, the messages just read stay in this consumer's pending list and
-		// the reconciliation scan recovers them, as for a consumer that died.
-		select {
-		case reads <- lbsRead{streams: res}:
-		case <-ctx.Done():
-			return
-		}
-		select {
-		case <-processed:
-		case <-ctx.Done():
+		if !r.handOverLBSRead(ctx, res, reads, processed) {
 			return
 		}
 	}
+}
+
+// handOverLBSRead hands one non-empty read to the processor and waits until the processor has
+// finished with it. It reports false when the client is stopping.
+//
+// The read can return messages even though the client is stopping: they arrived just as CLIENT
+// UNBLOCK was sent, or the read reached the server after the cancellation. If the processor has not
+// taken them, nothing will process them, so they are given back rather than stranded in this
+// consumer's pending list.
+func (r *RecoverableRedisStreamClient) handOverLBSRead(ctx context.Context, res []redis.XStream,
+	reads chan<- lbsRead, processed <-chan struct{}) bool {
+	if r.isContextDone(ctx) {
+		r.handBackLBSMessages(res)
+		return false
+	}
+
+	select {
+	case reads <- lbsRead{streams: res}:
+	case <-ctx.Done():
+		r.handBackLBSMessages(res)
+		return false
+	}
+
+	select {
+	case <-processed:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// handBackTimeout bounds how long a stopping reader spends giving back messages it read but will
+// not process. Done waits for the reader, so this also bounds how much longer Done can take.
+const handBackTimeout = 5 * time.Second
+
+// handBackLBSMessages gives back messages the reader took off the LBS stream but that will not be
+// processed because the client is stopping.
+//
+// XREADGROUP has already put them in this consumer's pending list, but no lock was taken for them,
+// so no lock expiry announces them to the other consumers. Left there, only the reconciliation scan
+// could recover them, after MinIdleTime, and only once the entries ahead of them in the group's
+// pending list fit in its batch. Each one is re-added as a new message (XACK, XADD, XDEL, as reQueue
+// does) so that a live consumer reads it at once. The retry count is kept: the message was never
+// processed. A message that cannot be given back, because Redis is unreachable or the client has
+// been closed, stays pending for the reconciliation scan, as for a consumer that died.
+func (r *RecoverableRedisStreamClient) handBackLBSMessages(streams []redis.XStream) {
+	ctx, cancel := context.WithTimeout(context.Background(), handBackTimeout)
+	defer cancel()
+
+	for _, stream := range streams {
+		for _, message := range stream.Messages {
+			if err := r.handBackLBSMessage(ctx, message); err != nil {
+				r.logger.Warn("could not give back an unprocessed LBS message; the reconciliation scan will recover it",
+					"error", err, "id_in_lbs", message.ID)
+			}
+		}
+	}
+}
+
+// handBackLBSMessage re-adds one unprocessed LBS message for redistribution.
+func (r *RecoverableRedisStreamClient) handBackLBSMessage(ctx context.Context, message redis.XMessage) error {
+	// XACK first, as in reQueue: if it removes nothing, another consumer has already recovered the
+	// message and re-adding it would duplicate it.
+	acked, err := r.redisClient.XAck(ctx, r.lbsName(), r.lbsGroupName(), message.ID).Result()
+	if err != nil {
+		return err
+	}
+	if acked == 0 {
+		return nil
+	}
+
+	entry := lbsEntry{id: message.ID, values: message.Values}
+	dataStreamName, err := entry.dataStreamName()
+	if err != nil {
+		dataStreamName = unknownDataStream
+	}
+
+	err = r.redisClient.XAdd(ctx, &redis.XAddArgs{Stream: r.lbsName(), Values: entry.cloneValues()}).Err()
+	if err != nil {
+		r.metricsRecorder.RecordAckAddGap(dataStreamName)
+		r.logger.Error("XADD failed after XACK; unprocessed LBS message dropped (atomicity gap)",
+			"error", err, "data_stream", dataStreamName, "id_in_lbs", message.ID)
+		return err
+	}
+
+	if delErr := r.redisClient.XDel(ctx, r.lbsName(), message.ID).Err(); delErr != nil {
+		r.logger.Warn("error deleting given-back LBS entry", "error", delErr, "id_in_lbs", message.ID)
+	}
+
+	r.logger.Info("gave back an unprocessed LBS message on shutdown",
+		"data_stream", dataStreamName, "id_in_lbs", message.ID)
+	return nil
 }
 
 // readLBSOnce opens the dedicated connection if there is none, then runs one blocking XREADGROUP
