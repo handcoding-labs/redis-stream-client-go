@@ -58,6 +58,7 @@ client, err := rsc.NewRedisStreamClient(
         MaxRetries:        -1,                   // Default: 5
         InitialRetryDelay: 100*time.Millisecond, // Default: 100 * time.Millisecond
         MaxRetryDelay:     30*time.Second,       // Default: 30 * time.Second
+        FailoverTimeout:   60*time.Second,       // 0 means 60s; negative counts outages against MaxRetries
     }),
     rsc.WithLogger(slog.New(customHandler)),    // Optional: custom logger
 )
@@ -67,7 +68,7 @@ client, err := rsc.NewRedisStreamClient(
 |--------|-------------|---------|
 | `WithClusterMode(m)` | `ClusterModeSingleShard` or `ClusterModeOSS` (Redis Cluster) | SingleShard |
 | `WithRecoveryConfig(c)` | Tunes the periodic reconciliation scan (interval, min idle, batch, retries, DLQ) | 60s / 30s / 50 / 3 / "" |
-| `WithRetryConfig(config)` | Configure LBS-read retry behavior (see below) | 5 retries, 100ms-30s backoff |
+| `WithRetryConfig(config)` | Configure LBS-read retry behavior (see below) | 5 retries, 100ms-30s backoff, 60s failover timeout |
 | `WithLogger(logger)` | Custom slog.Logger implementation | slog.Default() |
 | `WithMetricsRecorder(recorder)` | Provide your own `metrics.Recorder` implementation for instrumentation | &metrics.NoopRecorder{} |
 
@@ -80,6 +81,14 @@ client, err := rsc.NewRedisStreamClient(
     - `MaxRetries = -1` => unlimited retries (recommended for production)  
              `= 0` => fail immediately (not recommended)  
              `> 0` = specific number of retry attempts
+- Errors that mean the Redis node serving the LBS stream is unreachable or changing role (connection
+  refused, reset, EOF, timeouts, and the `CLUSTERDOWN`, `TRYAGAIN`, `MOVED`, `ASK`, `LOADING`,
+  `READONLY` and `MASTERDOWN` replies) do **not** count against `MaxRetries`. The reader retries them,
+  at least once a second, until they have lasted `FailoverTimeout`, then terminates the stream. This
+  lets a consumer ride out a failover after a master dies, which takes about `cluster-node-timeout`
+  plus an election on a Redis Cluster (Sentinel: `down-after-milliseconds` plus the failover).
+  Set `FailoverTimeout` above that time for your deployment; a negative value counts these errors
+  against `MaxRetries` like any other, as before.
 - Logger defaults to `slog.Default()` which writes to `stderr`. Use `WithLogger()` to provide custom logging handler (e.g., for Cloud Logging, JSON formatting, etc.)
 - **Metrics:** to collect operational metrics, pass a recorder via `WithMetricsRecorder`.  A Prometheus implementation is included under
   `examples/prometheus`; see [docs/METRICS.md](METRICS.md) for full details.
@@ -329,33 +338,23 @@ client.Done(ctx)
 
 ### Shutdown and the Redis connection
 
-`Done()` cancels the client's context but does **not** close the Redis client you passed in; you
-own it. The consumer's blocking read on the LBS stream (`XREADGROUP ... BLOCK 0`) is not interrupted
-by canceling the context: it stays parked on the Redis server until its connection is closed.
+`Done()` stops the client and waits for its goroutines to exit, but does **not** close the Redis
+client that was passed in. The client is owned by the consumer of the library.
 
-If a new LBS message arrives while a stopped consumer's read is still parked, Redis can hand the
-message to it (Redis serves blocked clients in the order they started blocking, so this is most
-likely for a consumer that has been waiting the longest). Nothing processes that message. It sits in
-the stopped consumer's pending list until the reconciliation scan notices it, which takes up to
-`RecoveryConfig.MinIdleTime` plus one `ReconciliationInterval` (about 30-90 seconds with the
-defaults), and it uses up one of the message's `RecoveryConfig.MaxRetries`. It is never processed
-twice, and it is recovered without intervention.
+The consumer reads the LBS stream with a blocking `XREADGROUP` on a dedicated connection. Canceling a
+context does not interrupt a blocking read in go-redis, so on shutdown the library sends
+`CLIENT UNBLOCK` for that connection, and the read returns at once. Once `Done()` returns, no read of
+the stopped consumer is left parked on the server, so a new LBS message goes to a live consumer.
 
-This does not happen when a process dies (SIGKILL, OOM, pod eviction), because the operating system
-closes its connections. It only applies to a consumer that stops while its Redis connection stays
-open, for example while a process finishes its shutdown grace period or when consumers are stopped
-and started inside a long-running process.
+How long `Done()` takes is usually milliseconds, but it is not guaranteed. It also waits for:
+- the `CLIENT UNBLOCK` call itself, which is bounded only by the Redis client's own timeouts
+  (`DialTimeout`, `ReadTimeout`, `WriteTimeout`, retries);
+- the read, when the unblock arrives just before the read reaches the server or is denied: each read
+  blocks for at most the heartbeat interval (2s);
+- giving back messages the last read returned (at most 5s);
+- each `DoneStream` for the streams still held, and the delivery of notifications already queued.
 
-To avoid it, close the Redis client once `Done()` returns:
-
-```go
-<-sigChan
-client.Done(ctx)
-redisClient.Close() // closes the connection, which ends the parked read
-```
-
-If the Redis client is shared with other code and cannot be closed, give each stream client its own
-Redis client, or accept the bounded delay described above.
+`CLIENT UNBLOCK` is a prerequisite; see [Redis Prerequisites](#redis-prerequisites).
 
 ## Client ID
 
@@ -377,6 +376,25 @@ Or in `redis.conf`:
 ```
 notify-keyspace-events KEx
 ```
+
+The Redis user needs:
+
+- `CONFIG GET` and `CONFIG SET`, to apply the keyspace config (`@admin`);
+- `CLIENT ID`, to identify the LBS reader's dedicated connection (`@connection` only);
+- `CLIENT UNBLOCK`, to interrupt the blocking LBS read on shutdown (`@admin` and `@connection`).
+
+`Init` checks all of them before it starts and fails if one is denied: `CLIENT ID` and
+`CLIENT UNBLOCK` with `errs.ErrClientCommandNotPermitted`. A user granted `@admin` alone lacks
+`CLIENT ID`; add it with `ACL SETUSER <user> +client|id +client|unblock`.
+
+The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`, because the LBS read runs on a
+connection pinned to the node that serves the LBS stream. `Init` returns
+`errs.ErrUnsupportedClientType` for other types, such as `*redis.Ring`.
+
+The reader keeps that connection, taken from the client's connection pool, until the client stops.
+`PoolSize` (per node for a `*redis.ClusterClient`) must therefore be at least 2, so that locks,
+acknowledgements and the reconciliation scan still get a connection; `Init` returns
+`errs.ErrPoolTooSmall` otherwise. go-redis's default pool is far larger.
 
 ## Error Handling
 

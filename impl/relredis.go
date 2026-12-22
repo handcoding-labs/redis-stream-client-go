@@ -72,6 +72,9 @@ type RecoverableRedisStreamClient struct {
 	initialRetryDelay time.Duration
 	// maxRetryDelay is the maximum delay between retries
 	maxRetryDelay time.Duration
+	// failoverTimeout is how long connection and failover errors on the LBS read are retried;
+	// negative means they count against maxRetries instead
+	failoverTimeout time.Duration
 	// metricsRecorder is used to record metrics related to Redis mutex operations and stream processing
 	metricsRecorder metrics.Recorder
 	// clusterMode selects the keyspace-notification and recovery strategy
@@ -82,6 +85,8 @@ type RecoverableRedisStreamClient struct {
 	oss ossSubscriptions
 	// senders is the wait group that controls all senders to notification broker
 	senders *sync.WaitGroup
+	// reader tracks the goroutine running the blocking LBS read, which never sends notifications
+	reader *sync.WaitGroup
 }
 
 // NewRedisStreamClient creates a new RedisStreamClient
@@ -125,10 +130,12 @@ func NewRedisStreamClient(redisClient redis.UniversalClient, serviceName string,
 		maxRetries:        configs.DefaultMaxRetries,
 		initialRetryDelay: configs.DefaultInitialRetryDelay,
 		maxRetryDelay:     configs.DefaultMaxRetryDelay,
+		failoverTimeout:   configs.DefaultFailoverTimeout,
 		metricsRecorder:   &metrics.NoopRecorder{},
 		clusterMode:       ClusterModeSingleShard,
 		recoveryConfig:    DefaultRecoveryConfig(),
 		senders:           &sync.WaitGroup{},
+		reader:            &sync.WaitGroup{},
 		outputChanSize:    configs.DefaultOutputChanSize,
 	}
 
@@ -162,6 +169,18 @@ func (r *RecoverableRedisStreamClient) ID() string {
 // subscribing to expired events, and starting a blocking read on the LBS stream
 // Returns a channel to read messages from the LBS stream. The client should read from this channel and
 // process the messages.
+//
+// Before it changes any server config, Init checks the reader's prerequisites:
+//   - the Redis client is a *redis.Client (including one from redis.NewFailoverClient) or a
+//     *redis.ClusterClient, otherwise errs.ErrUnsupportedClientType;
+//   - its PoolSize (per node for a cluster client) is at least 2, because the LBS reader keeps one
+//     pooled connection until the client stops, otherwise errs.ErrPoolTooSmall;
+//   - the Redis user may run CLIENT ID and CLIENT UNBLOCK on the node that serves the LBS stream,
+//     otherwise errs.ErrClientCommandNotPermitted.
+//
+// It also needs CONFIG GET and CONFIG SET for the keyspace-notification config, and returns
+// errs.ErrExistingConfigWithoutOverride when that config is already set and WithForceConfigOverride
+// was not given.
 func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.RecoverableRedisNotification, error) {
 	// ClusterModeOSS requires a cluster client so that we can subscribe to keyspace notifications
 	// on every master and reload topology after a failover or when masters are added or removed.
@@ -169,6 +188,15 @@ func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.
 		if _, ok := r.redisClient.(*redis.ClusterClient); !ok {
 			return nil, errs.ErrClusterClientRequired
 		}
+	}
+
+	// check the LBS reader's prerequisites before changing any server config
+	reader := r.newLBSReader()
+	if err := reader.checkClientType(); err != nil {
+		return nil, err
+	}
+	if err := reader.checkClientCommands(ctx); err != nil {
+		return nil, err
 	}
 
 	keyspaceErr := r.enableKeyspaceNotifsForExpiredEvents(ctx, false)
@@ -188,14 +216,21 @@ func (r *RecoverableRedisStreamClient) Init(ctx context.Context) (<-chan notifs.
 		return nil, errs.NewRedisError(errs.OpCreateLBSStream, err)
 	}
 
-	//init starts three routines:
-	// one routine reads lbs stream continuously
-	// one routine listens to ksp notifications which is edge triggered system
-	// one routine that run reconciliation which is level triggered system
+	// Init starts four routines:
+	// the reader runs the blocking XREADGROUP on the LBS stream
+	// the processor takes locks for what the reader read and sends notifications
+	// one routine listens to ksp notifications, which is an edge triggered system
+	// one routine runs reconciliation, which is a level triggered system
 
-	// start blocking read on LBS stream
+	// read the LBS stream: the reader only runs the blocking XREADGROUP (and is interrupted on
+	// shutdown), the processor takes locks and sends notifications
+	pipe := newLBSPipe()
+	processor := r.newLBSProcessor()
+	r.reader.Go(func() {
+		reader.run(newCtx, pipe)
+	})
 	r.senders.Go(func() {
-		r.readLBSStream(newCtx)
+		processor.run(newCtx, pipe)
 	})
 
 	// listen to ksp chan

@@ -327,7 +327,7 @@ client, err := impl.NewRedisStreamClient(
 
 - **`WithClusterMode(mode)`**: Selects the recovery/keyspace strategy — `ClusterModeSingleShard` (default) or `ClusterModeOSS` (requires a `*redis.ClusterClient`). See [Cluster support](#cluster-support).
 - **`WithRecoveryConfig(config)`**: Tunes the periodic reconciliation scan (`ReconciliationInterval`, `MinIdleTime`, `BatchSize`, `MaxRetries`, `DLQStream`, `DLQMaxLen`). Defaults: 60s / 30s / 50 / 3 / `"<service>-input-dlq"` / 10000. A `RecoveryConfigBuilder` (`NewRecoveryConfigBuilder().…Build()`) is also available and validates on `Build()`.
-- **`WithRetryConfig(config)`**: Configures retry/backoff for transient LBS read errors.
+- **`WithRetryConfig(config)`**: Configures retry/backoff for transient LBS read errors. Connection and failover errors on the LBS read are retried for `FailoverTimeout` (default 60s) instead of counting against `MaxRetries`, so a consumer survives a master being killed and its replica promoted; set it above your deployment's failover time (see [docs/USAGE.md](docs/USAGE.md)).
 - **`WithLogger(logger)`**: Provide a custom `*slog.Logger`.
 - **`WithMetricsRecorder(recorder)`**: Provide a `metrics.Recorder` for instrumentation (see [docs/METRICS.md](docs/METRICS.md)).
 
@@ -448,7 +448,7 @@ err := client.Done(ctx)
 
 This method calls `DoneStream` for all active streams and then performs additional cleanup like closing channels and canceling contexts. The internal `NotificationBroker` ensures all pending notifications are drained before the output channel is closed.
 
-`Done` does not close the Redis client you passed in. Close it after `Done` returns: the consumer's blocking read on the LBS stream is not interrupted by cancellation, and until its connection is closed it can still be handed one newly added message, which is then recovered by the reconciliation scan after `MinIdleTime` (and uses one retry). See [Shutdown and the Redis connection](docs/USAGE.md#shutdown-and-the-redis-connection).
+`Done` does not close the Redis client that was passed in; it is owned by the consumer of the library. On shutdown the client interrupts its blocking read on the LBS stream with `CLIENT UNBLOCK`, so `Done` usually returns within milliseconds and leaves no read parked on the server. See [Shutdown and the Redis connection](docs/USAGE.md#shutdown-and-the-redis-connection).
 
 Method `ID()` can be used to obtain client ID for logging purposes:
 
@@ -593,6 +593,8 @@ go get github.com/handcoding-labs/redis-stream-client-go
 
 - Go 1.25.8+
 - Redis 6.0+ with keyspace notifications enabled (`notify-keyspace-events KEx`)
+- A Redis user allowed to run `CONFIG GET`, `CONFIG SET`, `CLIENT ID` and `CLIENT UNBLOCK` (`@admin` and `@connection`)
+- A `*redis.Client` or `*redis.ClusterClient` (`*redis.Ring` is not supported)
 - Environment variable: `POD_NAME` or `POD_IP`
 
 ## License

@@ -30,9 +30,10 @@ const (
 // RetryConfig holds all retry-related configuration
 type RetryConfig struct {
 	// MaxRetries is the maximum number of retry attempts
-	// -1 => unlimited retries
+	// -1 => unlimited retries for errors counted against MaxRetries
 	// 0 => no retries, fail immediately
 	// >0 => specific number of retry attempts
+	// Connection and failover errors use FailoverTimeout instead, unless it is negative.
 	MaxRetries int
 
 	// InitialRetryDelay is the initial delay before the first retry attempt
@@ -40,6 +41,19 @@ type RetryConfig struct {
 
 	// MaxRetryDelay is the maximum delay between retries (exponential backoff cap)
 	MaxRetryDelay time.Duration
+
+	// FailoverTimeout is how long the LBS reader keeps retrying while the node serving the LBS
+	// stream cannot be reached or is changing role: connection errors (refused, reset, EOF,
+	// timeouts) and the replies a cluster or replica sends during a failover (CLUSTERDOWN, TRYAGAIN,
+	// MOVED, ASK, LOADING, READONLY, MASTERDOWN). These errors do not count against MaxRetries; the
+	// reader gives up once they have lasted FailoverTimeout without a successful read. Set it above
+	// the time your deployment takes to promote a replica (for a Redis Cluster, roughly
+	// cluster-node-timeout plus a few seconds).
+	// 0 => DefaultFailoverTimeout (60s)
+	// <0 => no allowance: these errors count against MaxRetries like any other
+	// For unlimited outage retries, set MaxRetries to -1 and FailoverTimeout to a
+	// negative value.
+	FailoverTimeout time.Duration
 }
 
 // DefaultRetryConfig returns the default retry configuration
@@ -48,6 +62,7 @@ func DefaultRetryConfig() RetryConfig {
 		MaxRetries:        configs.DefaultMaxRetries,
 		InitialRetryDelay: configs.DefaultInitialRetryDelay,
 		MaxRetryDelay:     configs.DefaultMaxRetryDelay,
+		FailoverTimeout:   configs.DefaultFailoverTimeout,
 	}
 }
 
@@ -151,6 +166,10 @@ func WithRetryConfig(config RetryConfig) RecoverableRedisOption {
 		r.maxRetries = config.MaxRetries
 		r.initialRetryDelay = config.InitialRetryDelay
 		r.maxRetryDelay = config.MaxRetryDelay
+		r.failoverTimeout = config.FailoverTimeout
+		if r.failoverTimeout == 0 {
+			r.failoverTimeout = configs.DefaultFailoverTimeout
+		}
 		return nil
 	}
 }

@@ -12,6 +12,21 @@ var (
 	ErrPodConfigMissing      = errors.New("pod name or pod IP is missing")
 	ErrInvalidRecoveryConfig = errors.New("invalid recovery config")
 	ErrClusterClientRequired = errors.New("ClusterModeOSS requires a *redis.ClusterClient")
+	// ErrUnsupportedClientType is returned by Init for a Redis client that is neither a *redis.Client
+	// nor a *redis.ClusterClient (for example *redis.Ring): the LBS read needs a connection pinned to
+	// the node that serves the LBS stream.
+	ErrUnsupportedClientType = errors.New("redis client must be a *redis.Client or a *redis.ClusterClient")
+	// ErrClientCommandNotPermitted is returned by Init when the Redis user may not run CLIENT ID or
+	// CLIENT UNBLOCK on the node that serves the LBS stream. The LBS reader needs both: CLIENT ID to
+	// identify its dedicated connection, and CLIENT UNBLOCK to interrupt its blocking read on
+	// shutdown. CLIENT ID is in the @connection ACL category, CLIENT UNBLOCK in @admin and
+	// @connection.
+	ErrClientCommandNotPermitted = errors.New("redis user may not run CLIENT ID or CLIENT UNBLOCK")
+	// ErrPoolTooSmall is returned by Init when the Redis client's connection pool (per node, for a
+	// *redis.ClusterClient) holds fewer than two connections. The LBS reader keeps one connection for
+	// its blocking read until the client stops, so a pool of one leaves none for taking locks,
+	// acknowledging messages or the reconciliation scan.
+	ErrPoolTooSmall = errors.New("redis client's PoolSize must be at least 2: the LBS reader keeps one connection")
 
 	ErrKeyspaceNotifsAllMastersFailed = errors.New("failed to enable keyspace notifications on every master")
 )

@@ -285,19 +285,25 @@ redis-cli XTRIM my-service-input MAXLEN ~ 10000
 scale-down) is picked up 30-90 seconds later than usual, and its `_retry_count` is one higher than
 expected. The reconciliation scan logs a re-queue for it.
 
-**Cause:** `Done()` and context cancellation do not interrupt the consumer's blocking
-`XREADGROUP`. While the stopped consumer's Redis connection is still open, Redis can deliver one new
-message to it; nothing processes it, so it waits in that consumer's pending list until the scan
-re-queues it (`MinIdleTime` plus up to one `ReconciliationInterval`). There is no duplicate
-processing. Real crashes (SIGKILL, OOM, eviction) close the connection and are not affected.
+**Cause:** the message was read by the consumer just before it stopped, and could not be handed
+back. When the client stops, `Done()` interrupts the blocking `XREADGROUP` with `CLIENT UNBLOCK`,
+and any messages that read had just returned are given back to the LBS stream as new messages for a
+live consumer. If the process dies in that window (SIGKILL, OOM, eviction), or Redis cannot be
+reached while they are given back, the messages stay in that consumer's pending list until the scan
+re-queues them (`MinIdleTime` plus up to one `ReconciliationInterval`). There is no duplicate
+processing.
+
+One case is not recovered: giving a message back takes three commands (`XACK`, then `XADD`, then
+`XDEL`). If the `XACK` succeeds and the `XADD` fails, or the process dies between them, the message is
+no longer pending and was not re-added, so the scan cannot find it and it is lost. The client logs
+"XADD failed after XACK" and records `RecordAckAddGap` (not when the process is killed). `reQueue` has
+the same gap; making both atomic is tracked in #159.
 
 **Solutions:**
-- Close the Redis client right after `Done()` returns (see
-  [Shutdown and the Redis connection](USAGE.md#shutdown-and-the-redis-connection)).
-- If the client is shared and cannot be closed, use a dedicated Redis client per stream client.
-- Otherwise accept the bounded delay; lowering `RecoveryConfig.MinIdleTime` shortens it, at the cost
-  of more scan work and less tolerance for slow-but-alive consumers.
-- Frequent occurrences consume `MaxRetries`; watch the DLQ if you restart consumers often.
+- Nothing is needed for an occasional occurrence.
+- Lowering `RecoveryConfig.MinIdleTime` shortens the delay, at the cost of more scan work and less
+  tolerance for slow-but-alive consumers.
+- Frequent occurrences consume `MaxRetries`; watch the DLQ if consumers are often killed.
 
 ### Output Channel Closed Unexpectedly
 
@@ -310,7 +316,10 @@ case notifs.StreamTerminated:
 
 Common causes:
 - Context cancellation
-- Redis connection error
+- Redis connection error: the node serving the LBS stream stayed unreachable for longer than
+  `RetryConfig.FailoverTimeout` (default 60s), or another read error repeated more than
+  `RetryConfig.MaxRetries` times. If this happens during failovers, raise `FailoverTimeout` above the
+  time your cluster takes to promote a replica (about `cluster-node-timeout` plus a few seconds).
 - Explicit `Done()` call
 
 ## Memory Management Best Practices
