@@ -136,6 +136,9 @@ func setupSuite(t *testing.T) *testRedis {
 		return r
 	}
 
+	if r.isCluster() {
+		waitForHealthyCluster(t, r)
+	}
 	r.reset(t)
 	// Cleanups run last-in-first-out: stop the clients first, then wipe the server. Wiping also
 	// unblocks any XREADGROUP the stopped clients are still parked in.
