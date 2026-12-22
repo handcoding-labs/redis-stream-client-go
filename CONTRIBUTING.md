@@ -145,6 +145,22 @@ go test -v ./test -run TestLBS
 go test -bench=. ./...
 ```
 
+### GitHub Actions Security Checks
+
+[zizmor](https://docs.zizmor.sh/) scans GitHub Actions workflows for security issues.
+The `GitHub Actions Security` workflow runs on pull requests and pushes to `main`,
+weekly, and on manual dispatch. Findings fail the check and appear as annotations.
+It uses only `contents: read` permissions; SARIF uploads and online audits are
+explicitly disabled so the same offline checks can run on fork pull requests.
+
+Run the same pinned version locally with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uvx zizmor==1.33.1 --offline --strict-collection .
+```
+
+Keep the version above in sync with `.github/workflows/zizmor.yml`.
+
 ## 📝 Code Style Guidelines
 
 ### Go Standards
