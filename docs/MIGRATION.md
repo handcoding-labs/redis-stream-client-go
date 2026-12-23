@@ -10,7 +10,7 @@ This guide lists the changes needed when upgrading. Release notes for every vers
 
 # Upgrading from v0.5.0
 
-These changes are not yet in a release.
+These changes ship in v0.6.0.
 
 ## 1. The Redis client must be a `*redis.Client` or a `*redis.ClusterClient`
 
